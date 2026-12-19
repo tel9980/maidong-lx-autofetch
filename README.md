@@ -69,6 +69,7 @@ hostname -I
 
 - 开机用遥控器选「**自动搜索局域网**」，会自动找到小主机，不用输 IP；
 - 之后每次开机自动连，全屏、遥控器方向键、屏幕常亮都处理好了；
+- 遥控器上的「**菜单**」/「**设置**」键可随时回到服务器地址设置页（换 IP / 换 NAS 时用）；
 - **服务端更新（音源/直播/曲库/界面）不用重装 APK**，下次打开就是新的。
 
 **下载地址**：打开本仓库的 [Releases](https://github.com/tel9980/maidong-lx-autofetch/releases/tag/tv-apk-latest)，下载 `maidong-ktv-tv.apk`，拷到 U 盘插电视上安装（电视要允许「未知来源」安装）。
@@ -125,7 +126,28 @@ docker compose up -d
 > 想本地自行构建也可以：`docker compose build`（把 compose 里的 `image:` 换成 `build: .`），
 > 需要本机有 git + ffmpeg（Dockerfile 会自动装）。
 
-## 本版优化（v1.2.0+）
+## 本版优化（v1.3.0）
+
+- **云盘同步更稳**：下载先写 `.part` 再原子改名 + 校验大小，断网不会留下半截文件被当成"已完成"；
+   单文件失败自动重试（默认 3 次，指数退避）；多文件并发下载（默认 4 个）；可选 `PRUNE=1`
+   清理云盘已删、本地残留的文件（默认关，保护本地数据）。
+- **同步结果可见 + 失败提醒**：同步结果写到 `data/sync-status.json`，`/api/v1/health` 的 `sync`
+   字段直接能看到（含 `ageMinutes`、`stale`）；配了 `SYNC_WEBHOOK_URL` 会发企业微信/钉钉/飞书通知，
+   登录过期这类静默失败也能第一时间知道。
+- **电视页面拆分**：`tv.html` 一个 1300 行的单文件拆成 `web-tv/index.html` + `assets/app.css` +
+   `assets/app.js`，改样式/改脚本不用在同一个大文件里翻。
+- **访问鉴权支持 cookie**：带 `?token=` 打开一次后服务端写 cookie，CSS/JS/音频等子请求自动带上
+   （原来只有页面 URL 带 token，子资源会被 401）。
+- **默认密钥警告**：`LIVE_PROXY_SECRET` 没设或还是 `change-me-to-a-random-hex` 时启动会打警告。
+- **可选非 root 运行**：设置 `PUID` / `PGID` 后容器降权运行（默认 root，兼容 NAS 上 root 属主的卷）。
+- **多架构镜像**：主镜像与 cloud189-sync 镜像都构建 `linux/amd64` + `linux/arm64`，ARM NAS 直接拉。
+- **镜像带版本号**：除 `latest` 外还会打 `v1.3.0` 标签（从 `server.js` 的 `VERSION` 读），方便回滚。
+- **CI 加了校验**：推镜像前跑 `node --check`（server.js、src/*.js、电视端 app.js），构建后启动容器
+   请求 `/api/v1/health` 做冒烟；上游有新 commit 时每周一自动开 issue 提醒升级。
+- **APK**：`versionCode` 跟随 CI 运行号自动递增（装新版能覆盖升级）；首次扫描局域网并发提到 64、
+   超时降到 800ms（最坏约 3 秒扫完）；遥控器「菜单」/「设置」键可随时回到服务器地址设置页。
+- **cloud189-sync 也发镜像**：`ghcr.io/tel9980/maidong-lx-autofetch-cloud189-sync:latest`，
+   compose 默认直接拉镜像，不用本地 build。
 
 - **K 歌**：酷我直链加 3 分钟 TTL 缓存 + inflight 去重，同一首歌并发点歌不会重复打酷我接口；
    过期缓存每 10 分钟自动清理，避免长期运行内存只增不减；
@@ -145,9 +167,23 @@ docker compose up -d
 | `ACCESS_TOKEN` | 打开 HTTP 访问鉴权 | 空（关闭） |
 | `LX_RETRY_MAX` | 音源拉取失败指数退避重试次数 | `4` |
 | `LIVE_PROXY_SECRET` | 固定直播反代签名密钥（建议部署前设随机值） | 每次启动随机 |
+| `PUID` / `PGID` | 以指定 uid/gid 运行容器（非 root） | `0`（root） |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
-记到 localStorage，之后播放/换台/API 自动带上，不用每次输。
+记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。
+
+### cloud189-sync 环境变量
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `CRON` | 同步时间（5 段 cron，北京时间） | `0 3 * * *` |
+| `OVERWRITE` | `1`=大小不一致就重下；`0`=只补缺失 | `0` |
+| `PRUNE` | `1`=清理云盘已删、本地残留的文件 | `0`（关） |
+| `SYNC_JOBS` | 并发下载文件数 | `4` |
+| `SYNC_RETRIES` | 单文件失败重试次数 | `3` |
+| `SYNC_WEBHOOK_URL` | 企业微信/钉钉/飞书机器人 webhook，同步结果通知 | 空（不通知） |
+| `SYNC_WEBHOOK_ON_SUCCESS` | `0`=只在失败时通知 | `1`（成功也发） |
+| `DRY_RUN` | `1`=只列不下载 | `0` |
 
 ## 天翼云盘（10T 当片源仓库用）
 
@@ -202,6 +238,11 @@ docker exec cloud189-sync tail -f /var/log/sync.log      # 看定时任务日志
 默认每天 03:00（北京时间）同步，改 `CRON` 环境变量即可。同步只补本地缺失的文件（`OVERWRITE=0`），
 不覆盖服务端已加工的曲库；要大小不一致就重下设 `OVERWRITE=1`。
 
+同步结果会写到 `data/sync-status.json`（`/api/v1/health` 的 `sync` 字段可看，超过 48 小时没更新会标 `stale`）。
+想让失败自动提醒，在 `docker-compose.cloud189.yml` 里填 `SYNC_WEBHOOK_URL`（企业微信/钉钉/飞书机器人
+webhook 均可，失败必发，成功默认也发，设 `SYNC_WEBHOOK_ON_SUCCESS: "0"` 可只发失败）。
+注意：登录过期时同步会失败并触发通知，重新扫码登录即可（见「首次配置」）。
+
 > ⚠️ `cloud189-config/` 目录存登录凭证，已在 `.gitignore` 排除，**不要提交或外传**。
 
 ### 云盘目录结构（重要：放错位置电视看不到）
@@ -243,15 +284,33 @@ docker exec cloud189-sync tail -f /var/log/sync.log      # 看定时任务日志
 
 一句话：**云盘只管把 `.ts` 和 `muse.db` 同步进共享卷；「刷新」的实际动作是手机端导入一次 muse.db，电视端重新进曲库页。**
 
+## 数据备份（重要）
+
+需要备份的只有这几样，其余都能重新下载或重建：
+
+| 位置 | 里面是什么 | 丢了会怎样 |
+|---|---|---|
+| `./data/library-index.json` | 曲库索引（编号、歌手、歌名） | 电视端曲库列表空了，重新扫库/导入 muse.db 可重建 |
+| `./data/muse.db`（你手动拷进来的那份） | 手机端曲库库文件 | 需要再从手机导一次 |
+| `./data/live/channels.json` | 直播频道表缓存 | 服务会重新拉取，不致命 |
+| `./data/bulk-antipiracy.txt` | 反盗版占位记录（MV 补下用） | 丢了不影响播放，只是补下 MV 会重新记 |
+| `./cloud189-config/config.json` | 天翼云盘登录凭证 | 需要重新扫码登录 |
+| `./music/`、`./mv/` | 歌和 MV 文件 | 体积大，丢了可从云盘重新同步 |
+
+最简单的做法：定时把 `data/` 和 `cloud189-config/` 打包备份到别处（云盘/另一块盘），
+例如 NAS 计划任务里 `tar czf /volume1/backup/maidong-$(date +%F).tar.gz -C /你的路径 data cloud189-config`。
+`music/`、`mv/` 不用备，云盘里有源。
+
 ## 方案 A：手动改服务端源码（不用镜像）
 
-1. 把本目录的 `server.js` **直接覆盖** 你服务端项目根目录的 `server.js`（已改好，版本号 1.2.0，
-   含音源自动拉取 + 直播支持，从上游 master 生成并通过 `node --check`）。原始文件另存为 `server.js.bak-autofetch`。
+1. 把本目录的 `server.js` **直接覆盖** 你服务端项目根目录的 `server.js`（已改好，版本号 1.3.0，
+   含音源自动拉取 + 直播支持，从上游 master 生成并通过 `node --check`）。
 2. 把 `src/lx-autofetch.js` 和 `src/live-source.js` 复制到你服务端项目的 `src/` 目录。
-   把 `web/tv/index.html`（本目录的 `tv.html`）复制到服务端项目的 `web/tv/index.html`（电视端直播入口）。
+   把本目录 `web-tv/` 里的 `index.html` 复制到服务端项目的 `web/tv/index.html`，
+   把 `web-tv/assets/app.css`、`web-tv/assets/app.js` 复制到服务端项目的 `web/tv/assets/`
+   （电视端页面拆成了 HTML + CSS + JS 三个文件，`hls.min.js` 仍在 `web/tv/assets/` 里不动）。
 
-   > 若你想自己打补丁而不用现成文件：`python3 patch_server.py /你的路径/maidong-ktv/server.js`
-   > （幂等，会自动备份）。版本号改成 1.2.0 是为了在 `/api/v1/health` 里确认新代码生效。
+   > 版本号改成 1.3.0 是为了在 `/api/v1/health` 里确认新代码生效。
 3. 在 `docker-compose.nas.yml` 的 `environment:` 里加：
 
    ```yaml

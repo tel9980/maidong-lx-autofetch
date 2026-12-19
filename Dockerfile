@@ -24,14 +24,19 @@ WORKDIR /app
 COPY --from=upstream /upstream/src ./src
 COPY --from=upstream /upstream/web ./web
 
-# 用本仓库的补丁覆盖：服务端、两个新增模块、电视端页面
+# 用本仓库的补丁覆盖：服务端、两个新增模块、电视端页面（index.html + app.css + app.js）
 COPY server.js ./server.js
 COPY src/live-source.js ./src/live-source.js
 COPY src/lx-autofetch.js ./src/lx-autofetch.js
-COPY tv.html ./web/tv/index.html
+COPY web-tv/index.html ./web/tv/index.html
+COPY web-tv/assets/app.css ./web/tv/assets/app.css
+COPY web-tv/assets/app.js ./web/tv/assets/app.js
 
-RUN apk add --no-cache ffmpeg \
+RUN apk add --no-cache ffmpeg su-exec \
  && mkdir -p /music /data /mv
+
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN chmod +x /app/docker-entrypoint.sh
 
 ENV PORT=8080 \
     DISCOVERY_PORT=18888 \
@@ -47,4 +52,4 @@ VOLUME /music /data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "require('http').get('http://127.0.0.1:'+process.env.PORT+'/api/v1/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
 
-CMD ["node", "server.js"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

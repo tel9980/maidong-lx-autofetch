@@ -61,7 +61,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -72,6 +72,19 @@ const LX_DIR = path.join(DATA_DIR, 'lx');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(MUSIC_DIR, { recursive: true });
 fs.mkdirSync(LX_DIR, { recursive: true });
+
+// 云盘同步（cloud189-sync）写进 DATA_DIR/sync-status.json 的结果，供 /api/v1/health 展示
+function readSyncStatus() {
+  try {
+    const p = path.join(DATA_DIR, 'sync-status.json');
+    const st = fs.statSync(p);
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const ageMin = Math.floor((Date.now() - st.mtimeMs) / 60000);
+    return { ...data, ageMinutes: ageMin, stale: ageMin > 60 * 48 };
+  } catch (_) {
+    return null; // 没跑过同步 / 文件损坏都当没有
+  }
+}
 
 // ---------- LX 沙箱 + 脚本持久化 ----------
 
@@ -314,6 +327,7 @@ async function handleApi(req, res, url) {
       app: 'maidong-ktv-server', version: VERSION, ready: sandbox.ready,
       live: { channels: liveSource.channels.length, fetchedAt: liveSource.meta.fetchedAt, error: liveSource.meta.error },
       lx: sandbox.currentInfo(),
+      sync: readSyncStatus(),
       uptime: Math.floor(process.uptime()),
       caches: {
         museUrl: { entries: museUrlCache.size, hitRate: rate(stats.museHit, stats.museMiss) },
@@ -824,6 +838,7 @@ async function handleTs(req, res, filename, query) {
 
 /** ---------- 直播 HLS 安全反代 ---------- */
 const LIVE_PROXY_SECRET = process.env.LIVE_PROXY_SECRET || require('crypto').randomBytes(16).toString('hex');
+const LIVE_PROXY_SECRET_IS_DEFAULT = !process.env.LIVE_PROXY_SECRET || process.env.LIVE_PROXY_SECRET === 'change-me-to-a-random-hex';
 function liveSign(u) {
   return require('crypto').createHmac('sha256', LIVE_PROXY_SECRET).update(u).digest('hex').slice(0, 32);
 }
@@ -944,7 +959,17 @@ const server = http.createServer((req, res) => {
   if (ACCESS_TOKEN) {
     const remote = req.socket.remoteAddress || '';
     const local = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    const supplied = url.searchParams.get('token') || req.headers['x-access-token'];
+    const qToken = url.searchParams.get('token');
+    const cookieToken = (() => {
+      const raw = req.headers.cookie || '';
+      const m = raw.match(/(?:^|;\s*)md_token=([^;]+)/);
+      try { return m ? decodeURIComponent(m[1]) : ''; } catch (_) { return ''; }
+    })();
+    const supplied = qToken || req.headers['x-access-token'] || cookieToken;
+    // 首次带 ?token= 进入后写 cookie，后续 CSS/JS/音频等子请求自动带上，不用每个 URL 拼 token
+    if (qToken && qToken === ACCESS_TOKEN) {
+      res.setHeader('Set-Cookie', `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; SameSite=Lax`);
+    }
     if (!local && supplied !== ACCESS_TOKEN) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'unauthorized', hint: '加 ?token= 或 X-Access-Token 头' }));
@@ -1005,6 +1030,9 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`  电视端: http://<NAS_IP>:${PORT}/tv   手机端: http://<NAS_IP>:${PORT}/m`);
   console.log(`  曲库卷: ${MUSIC_DIR}   数据卷: ${DATA_DIR}`);
   if (ACCESS_TOKEN) console.log(`  访问鉴权: 已开启（?token= 或 X-Access-Token）`);
+  if (LIVE_PROXY_SECRET_IS_DEFAULT) {
+    console.warn('  ⚠ LIVE_PROXY_SECRET 未设置或仍是默认占位值：直播 HLS 链接签名可被预测，请改成随机串（如 openssl rand -hex 16）');
+  }
 });
 
 // ---------- 定时清理过期的直链缓存（避免长期运行内存只增不减） ----------

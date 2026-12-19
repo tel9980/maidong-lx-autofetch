@@ -231,7 +231,8 @@ class MainActivity : AppCompatActivity() {
             showSetup("无法获取本机局域网地址，请手动输入服务器 IP")
             return
         }
-        val executor = Executors.newFixedThreadPool(16)
+        // 64 并发 + 800ms 超时：最坏 254/64*0.8 ≈ 3 秒扫完整个 /24 网段
+        val executor = Executors.newFixedThreadPool(64)
         connectionExecutor = executor
         val found = AtomicBoolean(false)
         val remaining = java.util.concurrent.atomic.AtomicInteger(addresses.size)
@@ -280,8 +281,8 @@ class MainActivity : AppCompatActivity() {
     private fun checkServer(serverUrl: String): Boolean {
         return runCatching {
             val connection = URL("${serverUrl.trimEnd('/')}/api/v1/health").openConnection() as HttpURLConnection
-            connection.connectTimeout = 1200
-            connection.readTimeout = 1200
+            connection.connectTimeout = 800
+            connection.readTimeout = 800
             connection.requestMethod = "GET"
             connection.instanceFollowRedirects = true
             val code = connection.responseCode
@@ -328,8 +329,14 @@ class MainActivity : AppCompatActivity() {
             hideCustomView()
             return true
         }
+        // 遥控器「菜单」/「设置」键：随时回到服务器地址设置页（主页不放按钮，保持电视画面干净）
+        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_SETTINGS) {
+            destroyWebView()
+            showSetup()
+            return true
+        }
         // 主页不显示设置入口；返回键只交给网页返回历史或退出应用。
-        if (keyCode == KeyEvent.KEYCODE_BACK && ::webView.isInitialized && webView.canGoBack()) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && pageLoaded && ::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
             return true
         }
@@ -354,6 +361,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun destroyWebView() {
+        pageLoaded = false
         if (::webView.isInitialized) {
             webView.stopLoading()
             webView.destroy()

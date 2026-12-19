@@ -14,6 +14,9 @@ services:
       LIVE_PROXY_SECRET: "change-me-to-a-random-hex"
       LX_REFRESH_HOURS: "6"
       LIVE_REFRESH_HOURS: "24"
+      # 可选：让容器以非 root 身份运行（默认 root，兼容 NAS 上 root 属主的挂载卷）
+      # PUID: "1000"
+      # PGID: "1000"
     volumes:
       - ./music:/music
       - ./data:/data

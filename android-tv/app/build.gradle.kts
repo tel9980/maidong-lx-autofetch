@@ -11,8 +11,9 @@ android {
         applicationId = "com.maidong.ktv.tv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // CI 通过 -PappVersionCode=... -PappVersionName=... 传入；本地构建用默认值
+        versionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 1
+        versionName = project.findProperty("appVersionName")?.toString() ?: "1.0.0"
     }
 
     compileOptions {

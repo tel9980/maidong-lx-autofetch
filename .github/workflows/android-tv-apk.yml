@@ -45,7 +45,13 @@ jobs:
       # 用 debug 变体：自动生成的 debug keystore 签名，可直接装到电视。
       # release 变体在本项目里 isMinifyEnabled=false，与 debug 功能一致，但没有签名配置会产出 unsigned APK。
       - name: Build APK
-        run: gradle -p android-tv assembleDebug --no-daemon
+        # versionCode / versionName 跟随 CI 运行号递增，装新版时系统才会覆盖升级
+        run: |
+          VERSION_CODE=$((100 + ${{ github.run_number }}))
+          VERSION_NAME="1.0.${{ github.run_number }}"
+          echo "versionCode=$VERSION_CODE versionName=$VERSION_NAME"
+          gradle -p android-tv assembleDebug --no-daemon \
+            -PappVersionCode=$VERSION_CODE -PappVersionName=$VERSION_NAME
 
       - name: Rename APK
         run: cp android-tv/app/build/outputs/apk/debug/app-debug.apk maidong-ktv-tv.apk
@@ -60,6 +66,7 @@ jobs:
 
             - 下载 `maidong-ktv-tv.apk` 拷到 U 盘，插电视安装。
             - 首次打开选「自动搜索局域网」，或手动输入 `192.168.2.x:8080`。
+            - 遥控器「菜单」/「设置」键可随时回到服务器地址设置页。
             - 服务端音源 / 直播 / 界面更新不用重装 APK，下次打开自动生效。
           files: maidong-ktv-tv.apk
           generate_release_notes: false
