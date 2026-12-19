@@ -115,12 +115,23 @@ class LiveSource {
     this.meta = { source: '', fetchedAt: null, count: 0, error: null };
     this._timer = null;
     this._allowed = new Set(); // URL 白名单，反代 O(1) 校验
+    this._byGroup = new Map(); // group → 频道数组，分组过滤 O(1)
   }
 
   _setChannels(channels) {
-    this.channels = channels;
-    this.groups = this._buildGroups(channels);
-    this._allowed = new Set(channels.map((c) => c.url));
+    // 预计算小写字段，避免每次 list() 过滤都 toLowerCase
+    this.channels = channels.map((c) => ({
+      ...c,
+      _name: String(c.name || '').toLowerCase(),
+      _group: String(c.group || '').toLowerCase(),
+    }));
+    this.groups = this._buildGroups(this.channels);
+    this._allowed = new Set(this.channels.map((c) => c.url));
+    this._byGroup = new Map();
+    for (const c of this.channels) {
+      const arr = this._byGroup.get(c.group);
+      if (arr) arr.push(c); else this._byGroup.set(c.group, [c]);
+    }
   }
 
   async loadFromCache() {
@@ -180,10 +191,10 @@ class LiveSource {
   /** 频道列表（可按分组/关键字过滤） */
   list({ group, keyword, limit = 3000 } = {}) {
     let list = this.channels;
-    if (group && group !== '全部') list = list.filter((c) => c.group === group);
+    if (group && group !== '全部') list = this._byGroup.get(group) || [];
     if (keyword) {
       const kw = String(keyword).toLowerCase();
-      list = list.filter((c) => c.name.toLowerCase().includes(kw) || c.group.toLowerCase().includes(kw));
+      list = list.filter((c) => c._name.includes(kw) || c._group.includes(kw));
     }
     return { channels: list.slice(0, limit), total: list.length, groups: this.groups, meta: this.meta };
   }

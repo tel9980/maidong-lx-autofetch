@@ -159,6 +159,16 @@ docker compose up -d
   `X-Access-Token`；本地回环与 UDP 发现不受影响。默认关闭，局域网不必开。
 - **上游更新检查**：`sh check-upstream.sh` 一键对比锁定的上游 commit 与最新 commit，提示是否该升级。
 - **天翼云盘同步**：独立 `cloud189-sync` 容器把云盘增量拉进共享卷（详见下方「天翼云盘」一节）。
+- **稳定性/效率（v1.4.1）**：
+  - 全局下载并发预算 `DOWNLOAD_BUDGET`（默认 8）：缓存自动下载、边下边存代理、批量下载共用，防把 NAS 和上游打满；
+  - 落盘前检查磁盘余量 `MIN_FREE_DISK_MB`（默认 512MB），不够直接报错不写坏文件；下载校验 Content-Length，不完整自动删 `.part`；
+  - 目录扫描 / 曲库索引 / 批量下载目录 / 记录文件都按 mtime 缓存，不再每次请求全量 `readdir`；
+  - 多段下载拼接改流式（不再把整首歌读进内存），内存占用更稳；
+  - 内存缓存加容量上限（酷我直链 1000、直播地址 500、HLS 256），长期运行不涨内存；
+  - 新增 `/api/v1/metrics`（请求数、5xx、慢请求、下载并发、HLS 并发、缓存条目），可选 `ALERT_WEBHOOK` 在 5xx 时推送；
+  - 优雅退出（SIGTERM 时停新任务、清半截文件）、HTTP 超时/连接数上限、单 IP 直播并发限制 `LIVE_MAX_PER_IP`（默认 4）；
+  - 电视端轮询改 5 秒 + ETag/304，状态没变不重复传 JSON；
+  - 加 `node --test` 单测（server-utils / 索引缓存 / 目录缓存），CI 自动跑。
 
 ### 可选环境变量（都设了才有对应行为，默认不影响现有部署）
 
@@ -173,6 +183,11 @@ docker compose up -d
 | `MAX_CONCURRENT_HLS` | 同时进行的 MV→HLS 转封装上限（ffmpeg 进程数） | `2` |
 | `PART_TTL_HOURS` | 启动时清理超过该小时数的遗留 `.part` 半截文件 | `6` |
 | `SLOW_LOG_MS` | 请求耗时 ≥ 该毫秒数（或 5xx）时打一行 `[slow]` 日志 | `2000` |
+| `DOWNLOAD_BUDGET` | 全局下载并发上限（缓存自动缓存 / 代理下载 / 批量下载共用） | `8` |
+| `MIN_FREE_DISK_MB` | 落盘前要求的最小磁盘余量（MB），不足则拒绝写入 | `512` |
+| `REQUEST_TIMEOUT_MS` | 单个 HTTP 请求最长处理时间 | `300000` |
+| `LIVE_MAX_PER_IP` | 单个 IP 同时进行的直播流数量上限 | `4` |
+| `ALERT_WEBHOOK` | 5xx 时 POST `{text, at}` 到该地址（企业微信/钉钉/飞书机器人），1 条/分钟限流 | 空（不推送） |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
 记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。

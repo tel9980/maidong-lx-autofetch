@@ -28,6 +28,11 @@ COPY --from=upstream /upstream/web ./web
 COPY server.js ./server.js
 COPY src/live-source.js ./src/live-source.js
 COPY src/lx-autofetch.js ./src/lx-autofetch.js
+COPY src/server-utils.js ./src/server-utils.js
+COPY src/dl-budget.js ./src/dl-budget.js
+COPY src/cache.js ./src/cache.js
+COPY src/bulk.js ./src/bulk.js
+COPY src/muse-rank.js ./src/muse-rank.js
 COPY web-tv/index.html ./web/tv/index.html
 COPY web-tv/assets/app.css ./web/tv/assets/app.css
 COPY web-tv/assets/app.js ./web/tv/assets/app.js

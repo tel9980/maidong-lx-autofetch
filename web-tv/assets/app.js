@@ -13,6 +13,19 @@ const api = (p, opt) => fetch(withToken(p), opt).then(async (r) => {
   if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
   return j;
 });
+// 带 ETag 的轮询请求：服务端返回 304 时直接用上次的数据，省流量也省服务端序列化
+const apiCache = new Map();
+async function apiCached(p) {
+  const prev = apiCache.get(p);
+  const headers = {};
+  if (prev && prev.etag) headers['If-None-Match'] = prev.etag;
+  const r = await fetch(withToken(p), { headers });
+  if (r.status === 304 && prev) return prev.data;
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  apiCache.set(p, { etag: r.headers.get('etag') || '', data: j });
+  return j;
+}
 const esc = (v) => String(v || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 let currentSong = null, lyricLines = [], vocalOn = true;
@@ -133,11 +146,11 @@ function renderBulk(st) {
     : '';
 }
 async function pollBulk() {
-  try { renderBulk(await api('/api/v1/bulk/status')); } catch (_) {}
+  try { renderBulk(await apiCached('/api/v1/bulk/status')); } catch (_) {}
 }
 function startBulkPoll() {
   if (bulkPollTimer) return;
-  bulkPollTimer = setInterval(pollBulk, 2000);
+  bulkPollTimer = setInterval(pollBulk, 5000);
   pollBulk();
 }
 function stopBulkPoll() { clearInterval(bulkPollTimer); bulkPollTimer = null; }
@@ -314,7 +327,7 @@ function startDlPoll() {
   if (dlPollTimer) return;
   dlPollTimer = setInterval(async () => {
     try {
-      const st = await api('/api/v1/library/status');
+      const st = await apiCached('/api/v1/library/status');
       const n = (st.pending || 0) + (st.active || 0);
       if (n > 0) {
         dlHadPending = true;
@@ -327,7 +340,7 @@ function startDlPoll() {
       }
       if (st.failedCount > 0 && dlHadPending && n === 0) toast(`有 ${st.failedCount} 首下载失败（详见手机端 /m 曲库页）`);
     } catch (_) {}
-  }, 2500);
+  }, 5000);
 }
 
 // ---------- 搜索（屏上键盘） ----------

@@ -28,6 +28,10 @@ const { BulkDownloader } = require('./src/bulk');
 const { SongQueue } = require('./src/queue');
 const { MuseRank } = require('./src/muse-rank');
 const { KtvApi } = require('./src/vendor-ktv-api');
+const dlBudget = require('./src/dl-budget');
+const {
+  createSemaphore, pruneUrlCache, capMap, etagFor, rewriteLivePlaylist, checkFreeSpace,
+} = require('./src/server-utils');
 
 // ----- muse 云曲库换链（和音元官方接口，仅在服务端调用） -----
 // 客户端通过 /api/v1/muse/url 间接换链，本机设备不接触 kk456/ac16/cherryonline 域名，
@@ -49,37 +53,37 @@ const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0 };
 const SLOW_LOG_MS = Number(process.env.SLOW_LOG_MS || 2000);
 
 // 上游并发控制：避免多台电视同时点歌把 CDN / 磁盘 / ffmpeg 打满
-function createSemaphore(max) {
-  let active = 0;
-  const waiters = [];
-  return {
-    acquire(timeoutMs = 0) {
-      if (active < max) { active++; return Promise.resolve(); }
-      return new Promise((resolve, reject) => {
-        const waiter = { resolve, reject, timer: null };
-        if (timeoutMs > 0) {
-          waiter.timer = setTimeout(() => {
-            const i = waiters.indexOf(waiter);
-            if (i >= 0) { waiters.splice(i, 1); reject(new Error('下载队列繁忙，请稍后重试')); }
-          }, timeoutMs);
-        }
-        waiters.push(waiter);
-      });
-    },
-    release() {
-      const next = waiters.shift();
-      if (next) {
-        if (next.timer) clearTimeout(next.timer);
-        next.resolve(); // 名额直接转交，active 不变
-      } else {
-        active = Math.max(0, active - 1);
-      }
-    },
-    stats() { return { active, waiting: waiters.length, max }; },
-  };
-}
-const downloadSem = createSemaphore(Math.max(1, Number(process.env.MAX_CONCURRENT_DOWNLOADS || 4)));
+// 全局下载预算：server 代理缓存、cache 自动缓存、bulk 批量下载共用同一个上限（DOWNLOAD_BUDGET）
+const downloadSem = {
+  acquire: (timeoutMs) => dlBudget.acquire(timeoutMs || 30000),
+  release: () => dlBudget.release(),
+  stats: () => dlBudget.stats(),
+};
 const hlsSem = createSemaphore(Math.max(1, Number(process.env.MAX_CONCURRENT_HLS || 2)));
+
+// 运行指标（/api/v1/metrics 暴露；进程重启归零）
+const metrics = {
+  requests: 0, errors5xx: 0, slow: 0, liveActive: 0, startedAt: Date.now(),
+};
+let lastAlertAt = 0;
+function alertWebhook(text) {
+  const url = process.env.ALERT_WEBHOOK;
+  if (!url) return;
+  const now = Date.now();
+  if (now - lastAlertAt < 60 * 1000) return; // 最多 1 条/分钟，防刷屏
+  lastAlertAt = now;
+  try {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? require('https') : require('http');
+    const req = lib.request({
+      hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search, method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    }, (res) => res.resume());
+    req.on('error', () => {});
+    req.end(JSON.stringify({ text, at: new Date().toISOString() }));
+  } catch (_) { /* 告警失败不影响业务 */ }
+}
 
 function resolveMuseUrl(no) {
   const hit = museUrlCache.get(no);
@@ -92,6 +96,7 @@ function resolveMuseUrl(no) {
       if (!cdn) return null;
       const path = '/ts/' + encodeURIComponent(no + '.ts') + '?src=' + encodeURIComponent(cdn);
       museUrlCache.set(no, { url: path, at: Date.now() });
+      capMap(museUrlCache, 1000);
       return path;
     } finally {
       museUrlInflight.delete(no);
@@ -101,7 +106,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -180,7 +185,7 @@ async function resolveKwUrlCached(songId, quality) {
     try {
       const url = await kwUrl.resolveKwUrl(songId, quality);
       // 只缓存成功结果；失败(接口风控/变动)不缓存，下次点歌可重试
-      if (url) kwUrlCache.set(key, { url, at: Date.now() });
+      if (url) { kwUrlCache.set(key, { url, at: Date.now() }); capMap(kwUrlCache, 1000); }
       return url;
     } finally {
       kwUrlInflight.delete(key);
@@ -217,27 +222,28 @@ const hlsCache = new HlsCache(process.env.HLS_DIR || path.join(DATA_DIR, 'hls'))
 
 // 启动清理：上次异常退出（kill -9 / 断电 / OOM）遗留的 .part 半截文件，否则磁盘只增不减
 const PART_TTL_HOURS = Number(process.env.PART_TTL_HOURS || 6);
-function cleanupStaleParts(rootDirs, maxAgeMs) {
+async function cleanupStaleParts(rootDirs, maxAgeMs) {
   let removed = 0;
-  const walk = (dir, depth) => {
+  const walk = async (dir, depth) => {
     if (depth > 4) return;
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (_) { return; }
     for (const ent of entries) {
       const p = path.join(dir, ent.name);
-      if (ent.isDirectory()) { walk(p, depth + 1); continue; }
+      if (ent.isDirectory()) { await walk(p, depth + 1); continue; }
       if (!ent.name.endsWith('.part')) continue;
       try {
-        const st = fs.statSync(p);
-        if (Date.now() - st.mtimeMs > maxAgeMs) { fs.unlinkSync(p); removed++; }
+        const st = await fs.promises.stat(p);
+        if (Date.now() - st.mtimeMs > maxAgeMs) { await fs.promises.unlink(p); removed++; }
       } catch (_) { /* ignore */ }
     }
   };
-  rootDirs.filter(Boolean).forEach((d) => walk(d, 0));
-  if (removed) console.log(`[housekeeping] 启动清理遗留 .part 文件: ${removed} 个`);
+  for (const d of rootDirs.filter(Boolean)) await walk(d, 0);
+  if (removed) console.log(`[housekeeping] 清理遗留 .part 文件: ${removed} 个`);
   return removed;
 }
-cleanupStaleParts([MUSIC_DIR, BULK_DIR, process.env.HLS_DIR || path.join(DATA_DIR, 'hls')], PART_TTL_HOURS * 3600 * 1000);
+const PART_DIRS = [MUSIC_DIR, BULK_DIR, process.env.HLS_DIR || path.join(DATA_DIR, 'hls')];
+cleanupStaleParts(PART_DIRS, PART_TTL_HOURS * 3600 * 1000).catch(() => {});   // 后台跑，不阻塞启动
 
 /** 按 muse 编号找 MV 源文件：先查原编号名缓存（music/ts），再查批量下载的「歌手 - 歌名.ts」。 */
 async function findMvSource(no) {
@@ -249,7 +255,7 @@ async function findMvSource(no) {
 }
 
 // muse.db 排行榜（与安卓端同源，只读）
-const museRank = new MuseRank(DATA_DIR, MUSIC_DIR);
+const museRank = new MuseRank(DATA_DIR, MUSIC_DIR, { bulkDir: BULK_DIR });
 
 // ---------- 工具 ----------
 
@@ -272,6 +278,33 @@ function sendJson(res, code, obj) {
     'Access-Control-Allow-Origin': '*',
   });
   res.end(body);
+}
+
+/** 带 ETag/304 的 JSON 响应（轮询接口用：内容没变回 304，不带 body）。 */
+function sendJsonCached(req, res, obj) {
+  const body = JSON.stringify(obj);
+  const etag = etagFor(body);
+  if (req && req.headers && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
+    return res.end();
+  }
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ETag: etag,
+    'Cache-Control': 'no-cache',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(body);
+}
+
+// bulk.status() 结果缓存 1 秒：电视端轮询 /bulk/status 时不重复扫记录文件
+let bulkStatusCache = { at: 0, value: null };
+function bulkStatusCached() {
+  const now = Date.now();
+  if (bulkStatusCache.value && now - bulkStatusCache.at < 1000) return bulkStatusCache.value;
+  bulkStatusCache = { at: now, value: bulk.status() };
+  return bulkStatusCache.value;
 }
 
 function readBody(req, limit = 8 * 1024 * 1024) {
@@ -436,6 +469,16 @@ async function handleApi(req, res, url) {
       auth: ACCESS_TOKEN ? 'on' : 'off',
     });
   }
+  if (p === '/api/v1/metrics' && req.method === 'GET') {
+    return sendJson(res, 200, {
+      ...metrics,
+      uptime: Math.floor(process.uptime()),
+      downloads: dlBudget.stats(),
+      hls: hlsSem.stats(),
+      songCache: { pending: cache.pending.length, active: cache.active },
+      bulk: { running: !!bulk.state.running, done: bulk.state.done, failed: bulk.state.failed },
+    });
+  }
   if (p === '/api/v1/sources' && req.method === 'GET') {
     return sendJson(res, 200, {
       kw: { id: kw.ID, name: kw.NAME, actions: ['search', 'lyric', 'board'] },
@@ -574,7 +617,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, added, status: cache.status() });
   }
   if (p === '/api/v1/library/status' && req.method === 'GET') {
-    return sendJson(res, 200, cache.status());
+    return sendJsonCached(req, res, cache.status());
   }
   if (p === '/api/v1/library/status/clear-failed' && req.method === 'POST') {
     cache.failed = {};
@@ -583,7 +626,7 @@ async function handleApi(req, res, url) {
 
   // ----- muse.db 全库批量下载（最常唱优先） -----
   if (p === '/api/v1/bulk/status' && req.method === 'GET') {
-    return sendJson(res, 200, bulk.status());
+    return sendJsonCached(req, res, bulkStatusCached());
   }
   if (p === '/api/v1/bulk/import' && req.method === 'POST') {
     try {
@@ -750,6 +793,13 @@ function handleStream(req, res, url) {
  */
 async function proxyAndCache(remoteUrl, res, opts = {}) {
   const queueTimeout = Math.max(0, Number(process.env.DOWNLOAD_QUEUE_TIMEOUT || 30_000));
+  if (opts.targetPath) {
+    const minFree = Math.max(0, Number(process.env.MIN_FREE_DISK_MB || 512) || 512);
+    const space = await checkFreeSpace(path.dirname(opts.targetPath), minFree * 1024 * 1024);
+    if (!space.ok) {
+      throw new Error(`磁盘空间不足（剩余 ${Math.floor((space.free || 0) / 1048576)}MB，要求至少 ${minFree}MB）`);
+    }
+  }
   await downloadSem.acquire(queueTimeout);
   try {
     return await proxyAndCacheInner(remoteUrl, res, opts);
@@ -1002,25 +1052,22 @@ function liveProxyUrl(u, host) {
   return 'http://' + host + '/live/hls?url=' + encodeURIComponent(u) + '&sig=' + liveSign(u);
 }
 /** 把 m3u8 里的相对 URI（分片 / KEY / MAP / 子 playlist）改写成带签名的绝对代理 URL。 */
-function rewriteLivePlaylist(text, baseUrl, host) {
-  return String(text).replace(/\r/g, '').split('\n').map((line) => {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) {
-      // #EXT-X-KEY:METHOD=AES-128,URI="key.key" / #EXT-X-MAP:URI="init.mp4" / #EXT-X-PART:URI="..."
-      if (/^#EXT-X-(KEY|MAP|PART):/.test(t)) {
-        return line.replace(/URI="([^"]+)"/g, (m, val) => {
-          let abs;
-          try { abs = new URL(val, baseUrl).toString(); } catch (e) { return m; }
-          return 'URI="' + liveProxyUrl(abs, host) + '"';
-        });
-      }
-      return line;
-    }
-    let abs;
-    try { abs = new URL(t, baseUrl).toString(); } catch (e) { return line; }
-    if (!/^https?:\/\//.test(abs)) return line;
-    return liveProxyUrl(abs, host);
-  }).join('\n');
+function rewriteLivePlaylistForHost(text, baseUrl, host) {
+  return rewriteLivePlaylist(text, baseUrl, (abs) => liveProxyUrl(abs, host));
+}
+
+// 单 IP 直播并发上限，防一个客户端开一堆流把上游/带宽打满
+const LIVE_MAX_PER_IP = Math.max(1, Number(process.env.LIVE_MAX_PER_IP || 4));
+const livePerIp = new Map();
+function liveIpAcquire(ip) {
+  const n = livePerIp.get(ip) || 0;
+  if (n >= LIVE_MAX_PER_IP) return false;
+  livePerIp.set(ip, n + 1);
+  return true;
+}
+function liveIpRelease(ip) {
+  const n = (livePerIp.get(ip) || 1) - 1;
+  if (n <= 0) livePerIp.delete(ip); else livePerIp.set(ip, n);
 }
 /**
  * 直播反代：白名单 or 有效签名才放行；跟随 3xx；m3u8 改写相对分片为代理地址，TS 流式转发。
@@ -1029,14 +1076,36 @@ function handleLiveHls(req, res, upstream, sig) {
   if (!upstream || (!liveSource.isAllowed(upstream) && (!sig || sig !== liveSign(upstream)))) {
     return sendJson(res, 403, { error: '频道不在允许的直播源列表内' });
   }
+  const ip = req.socket.remoteAddress || 'unknown';
+  if (!liveIpAcquire(ip)) return sendJson(res, 429, { error: '直播并发过多，请稍后再试' });
+  metrics.liveActive++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    metrics.liveActive = Math.max(0, metrics.liveActive - 1);
+    liveIpRelease(ip);
+  };
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let currentReq = null;
+    let closed = false;
+    const done = () => { if (settled) return; settled = true; release(); resolve(); };
+    const fail = (e) => { if (settled) return; settled = true; release(); reject(e); };
+    // 客户端断开 → 立刻销毁上游请求，别让上游连接空转
+    res.on('close', () => {
+      closed = true;
+      try { if (currentReq) currentReq.destroy(); } catch (_) {}
+      done();
+    });
     let redirects = 0;
     const host = req.headers.host || 'localhost';
     const fetchUrl = (target) => {
+      if (closed) return done();
       let u;
-      try { u = new URL(target); } catch (e) { return reject(new Error('invalid url')); }
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('unsupported protocol'));
-      if (++redirects > 6) return reject(new Error('重定向次数过多'));
+      try { u = new URL(target); } catch (e) { return fail(new Error('invalid url')); }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return fail(new Error('unsupported protocol'));
+      if (++redirects > 6) return fail(new Error('重定向次数过多'));
       const lib = u.protocol === 'https:' ? https : http;
       const up = lib.request({
         hostname: u.hostname, port: u.port || undefined,
@@ -1044,13 +1113,14 @@ function handleLiveHls(req, res, upstream, sig) {
         headers: { 'User-Agent': 'MaidongKTV-Live/1.0', Referer: u.origin },
         timeout: 20000,
       }, (upRes) => {
+        if (closed) { upRes.resume(); return; }
         if (upRes.statusCode >= 300 && upRes.statusCode < 400 && upRes.headers.location) {
           upRes.resume();
           let next;
-          try { next = new URL(upRes.headers.location, u).toString(); } catch (e) { return reject(new Error('bad redirect')); }
+          try { next = new URL(upRes.headers.location, u).toString(); } catch (e) { return fail(new Error('bad redirect')); }
           return fetchUrl(next);
         }
-        if (upRes.statusCode !== 200) { upRes.resume(); return reject(new Error('上游 HTTP ' + upRes.statusCode)); }
+        if (upRes.statusCode !== 200) { upRes.resume(); return fail(new Error('上游 HTTP ' + upRes.statusCode)); }
         const ct = String(upRes.headers['content-type'] || '');
         const isPlaylist = u.pathname.toLowerCase().endsWith('.m3u8') || ct.includes('mpegurl') || ct.includes('m3u8');
         const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-cache' };
@@ -1062,24 +1132,29 @@ function handleLiveHls(req, res, upstream, sig) {
             chunks.push(c);
           });
           upRes.on('end', () => {
+            if (settled || closed) return;
             const body = Buffer.concat(chunks).toString('utf8');
-            const out = rewriteLivePlaylist(body, u.toString(), host);
+            const out = rewriteLivePlaylistForHost(body, u.toString(), host);
             headers['Content-Type'] = 'application/vnd.apple.mpegurl; charset=utf-8';
             res.writeHead(200, headers);
             res.end(out);
-            resolve();
+            done();
           });
-          upRes.on('error', reject);
+          upRes.on('error', fail);
         } else {
           headers['Content-Type'] = ct || 'video/mp2t';
           res.writeHead(200, headers);
-          upRes.on('data', (c) => { if (!res.destroyed) res.write(c); });
-          upRes.on('end', () => { res.end(); resolve(); });
-          upRes.on('error', reject);
+          upRes.on('data', (c) => {
+            if (res.destroyed) { upRes.destroy(); return; }
+            if (!res.write(c)) { upRes.pause(); res.once('drain', () => upRes.resume()); }
+          });
+          upRes.on('end', () => { if (!res.destroyed) res.end(); done(); });
+          upRes.on('error', fail);
         }
       });
+      currentReq = up;
       up.on('timeout', () => up.destroy(new Error('上游超时')));
-      up.on('error', reject);
+      up.on('error', fail);
       up.end();
     };
     fetchUrl(upstream);
@@ -1112,8 +1187,14 @@ const server = http.createServer((req, res) => {
 
   // 慢请求日志：超过 SLOW_LOG_MS（默认 2000ms）才打一行，方便发现卡顿来源
   const reqStart = Date.now();
+  metrics.requests++;
   res.on('finish', () => {
     const ms = Date.now() - reqStart;
+    if (res.statusCode >= 500) {
+      metrics.errors5xx++;
+      alertWebhook(`[maidong] ${req.method} ${url.pathname} ${res.statusCode} ${ms}ms`);
+    }
+    if (ms >= SLOW_LOG_MS) metrics.slow++;
     if (ms >= SLOW_LOG_MS || res.statusCode >= 500) {
       console.log(`[slow] ${req.method} ${url.pathname} ${ms}ms ${res.statusCode}`);
     }
@@ -1191,6 +1272,12 @@ const server = http.createServer((req, res) => {
   handleStatic(req, res, url);
 });
 
+// 连接保护：超时 + 最大连接数，防慢连接 / 异常客户端拖住进程
+server.requestTimeout = Number(process.env.REQUEST_TIMEOUT_MS || 300000); // 5 分钟（大文件下载）
+server.headersTimeout = Number(process.env.HEADERS_TIMEOUT_MS || 20000);
+server.keepAliveTimeout = Number(process.env.KEEPALIVE_TIMEOUT_MS || 65000);
+server.maxConnections = Number(process.env.MAX_CONNECTIONS || 500);
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[maidong-ktv-server] v${VERSION} listening on http://0.0.0.0:${PORT}`);
   console.log(`  电视端: http://<NAS_IP>:${PORT}/tv   手机端: http://<NAS_IP>:${PORT}/m`);
@@ -1201,21 +1288,43 @@ server.listen(PORT, '0.0.0.0', () => {
   }
 });
 
-// ---------- 定时清理过期的直链缓存（避免长期运行内存只增不减） ----------
+// ---------- 定时清理过期的直链缓存 + 遗留 .part（避免长期运行内存/磁盘只增不减） ----------
 // 只删过期的成功条目；inflight 里的在途 Promise 不碰（它们自己会 delete）。
-function pruneUrlCache(map, ttl) {
-  const now = Date.now();
-  let n = 0;
-  for (const [k, v] of map) {
-    if (now - v.at >= ttl) { map.delete(k); n++; }
-  }
-  return n;
-}
 setInterval(() => {
   const a = pruneUrlCache(museUrlCache, MUSE_URL_TTL);
   const b = pruneUrlCache(kwUrlCache, KW_URL_TTL);
+  capMap(museUrlCache, 1000);
+  capMap(kwUrlCache, 1000);
   if (a || b) console.log(`[housekeeping] 清理过期直链缓存: muse=${a} kw=${b}`);
 }, 10 * 60 * 1000).unref?.();
+
+setInterval(() => {
+  cleanupStaleParts(PART_DIRS, PART_TTL_HOURS * 3600 * 1000).catch(() => {});
+}, 60 * 60 * 1000).unref?.();
+
+// ---------- 优雅退出：收到 SIGTERM/SIGINT 后停新连接、等在途请求收尾、清 .part ----------
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[shutdown] 收到 ${signal}，开始优雅退出...`);
+  try { udp.close(); } catch (_) {}
+  try { if (bulk.state.running) bulk.stop(); } catch (_) {}
+  const force = setTimeout(() => {
+    console.warn('[shutdown] 等待超时，强制退出');
+    process.exit(0);
+  }, Number(process.env.SHUTDOWN_TIMEOUT_MS || 10000));
+  if (force.unref) force.unref();
+  server.close(async () => {
+    try { await cleanupStaleParts(PART_DIRS, 0); } catch (_) {}
+    console.log('[shutdown] 已退出');
+    process.exit(0);
+  });
+  // 空闲 keep-alive 连接直接关掉，不等
+  if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 // ---------- UDP 局域网发现（对齐 ktv-home：18888 广播 + 应答扫描） ----------
 

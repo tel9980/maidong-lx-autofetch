@@ -33,6 +33,9 @@ services:
     # 本地自行构建可改成：build: ./cloud189-sync
     container_name: cloud189-sync
     restart: unless-stopped
+    # 资源上限：防同步大文件时把 NAS 拖垮（按需调整）
+    mem_limit: 512m
+    cpus: 1.0
     logging:
       driver: json-file
       options:

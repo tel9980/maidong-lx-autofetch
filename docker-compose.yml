@@ -5,6 +5,9 @@ services:
     container_name: maidong-lx
     restart: unless-stopped
     network_mode: host
+    # 资源上限：防内存泄漏 / 异常大文件把 NAS 拖垮（按需调整）
+    mem_limit: 1g
+    cpus: 2.0
     logging:
       driver: json-file
       options:
@@ -19,6 +22,10 @@ services:
       LIVE_PROXY_SECRET: "change-me-to-a-random-hex"
       LX_REFRESH_HOURS: "6"
       LIVE_REFRESH_HOURS: "24"
+      # 全局下载并发上限（server 代理缓存 / cache 自动缓存 / bulk 批量下载共用）
+      DOWNLOAD_BUDGET: "8"
+      # 落盘前要求的最小磁盘余量（MB）
+      MIN_FREE_DISK_MB: "512"
       # 可选：让容器以非 root 身份运行（默认 root，兼容 NAS 上 root 属主的挂载卷）
       # PUID: "1000"
       # PGID: "1000"
