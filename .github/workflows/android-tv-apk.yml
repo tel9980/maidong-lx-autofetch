@@ -1,0 +1,63 @@
+name: Build Android TV APK
+
+# 只在 android-tv 源码或本 workflow 变化时构建 APK。
+# 服务端 / 音源 / README 的 push 不会触发，避免浪费 CI。
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'android-tv/**'
+      - '.github/workflows/android-tv-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 需要写权限才能发布 Release / 上传 Asset
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform 35 & build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      # AGP 8.6.0 要求 Gradle 8.7+；本仓库不含 gradlew wrapper，用 setup-gradle 提供 gradle 命令。
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      # 用 debug 变体：自动生成的 debug keystore 签名，可直接装到电视。
+      # release 变体在本项目里 isMinifyEnabled=false，与 debug 功能一致，但没有签名配置会产出 unsigned APK。
+      - name: Build APK
+        run: gradle -p android-tv assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp android-tv/app/build/outputs/apk/debug/app-debug.apk maidong-ktv-tv.apk
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: tv-apk-latest
+          name: 麦动KTV TV 电视端 APK（自动构建）
+          body: |
+            自动从 `android-tv/` 源码构建，每次 push 该目录都会覆盖更新这个 APK。
+
+            - 下载 `maidong-ktv-tv.apk` 拷到 U 盘，插电视安装。
+            - 首次打开选「自动搜索局域网」，或手动输入 `192.168.2.x:8080`。
+            - 服务端音源 / 直播 / 界面更新不用重装 APK，下次打开自动生效。
+          files: maidong-ktv-tv.apk
+          generate_release_notes: false
