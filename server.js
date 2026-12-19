@@ -101,7 +101,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
