@@ -466,7 +466,15 @@
 <script>
 'use strict';
 const $ = (s) => document.querySelector(s);
-const api = (p, opt) => fetch(p, opt).then(async (r) => {
+// 访问鉴权：若页面地址带 ?token=，后续所有请求自动带上（localStorage 记住）
+const URL_TOKEN = new URLSearchParams(location.search).get('token');
+if (URL_TOKEN) { try { localStorage.setItem('md_access_token', URL_TOKEN); } catch (_) {} }
+const ACCESS_TOKEN = URL_TOKEN || (() => { try { return localStorage.getItem('md_access_token') || ''; } catch (_) { return ''; } })();
+const withToken = (u) => {
+  if (!ACCESS_TOKEN) return u;
+  return u + (u.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(ACCESS_TOKEN);
+};
+const api = (p, opt) => fetch(withToken(p), opt).then(async (r) => {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
   return j;
@@ -926,15 +934,16 @@ function playVideo(song) {
   $('#vizHome').style.display = 'none';
   v.style.display = 'block';
   destroyHls();
+  const videoSrc = withToken(song.videoUrl);
   if (window.Hls && Hls.isSupported()) {
     hlsInstance = new Hls({ manifestLoadingTimeOut: 30000, manifestLoadingMaxRetry: 3 });
-    hlsInstance.loadSource(song.videoUrl);
+    hlsInstance.loadSource(videoSrc);
     hlsInstance.attachMedia(v);
     hlsInstance.on(Hls.Events.ERROR, (_, data) => {
       if (data.fatal) { toast('MV 加载失败'); songEnded(); }
     });
   } else {
-    v.src = song.videoUrl;   // Safari / 部分电视内核原生支持 HLS
+    v.src = videoSrc;   // Safari / 部分电视内核原生支持 HLS
   }
   v.play().catch(() => {});
 }
@@ -956,7 +965,7 @@ async function playNext() {
       v.pause(); v.style.display = 'none'; v.removeAttribute('src');
       destroyHls();
       $('#vizHome').style.display = '';
-      $('#audio').src = `/stream?songId=${encodeURIComponent(song.songId)}&title=${encodeURIComponent(t)}&singer=${encodeURIComponent(sg)}&quality=128k`;
+      $('#audio').src = withToken(`/stream?songId=${encodeURIComponent(song.songId)}&title=${encodeURIComponent(t)}&singer=${encodeURIComponent(sg)}&quality=128k`);
       $('#audio').play().catch(() => {});
     }
     $('#btnPause').textContent = '暂停';
@@ -1260,7 +1269,7 @@ function playLive(ch, isAuto) {
   v.style.display = 'block';
   $('#subNp .t').textContent = ch.name;
   $('#subNp .s').textContent = ch.group + ' · 直播';
-  const src = '/live/hls?url=' + encodeURIComponent(ch.url);
+  const src = withToken('/live/hls?url=' + encodeURIComponent(ch.url));
   if (window.Hls && Hls.isSupported()) {
     liveHls = new Hls({ manifestLoadingTimeOut: 30000, manifestLoadingMaxRetry: 2 });
     liveHls.on(Hls.Events.ERROR, (_, data) => {

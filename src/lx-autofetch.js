@@ -7,6 +7,7 @@
  *   LX_REFRESH_HOURS  定时刷新间隔（小时），默认 24；0 = 仅启动拉一次
  *   LX_FETCH_TIMEOUT  单次拉取超时（毫秒），默认 30000
  *   LX_FETCH_MAXBYTES 脚本大小上限（字节），默认 8 MiB
+ *   LX_RETRY_MAX      拉取失败后的指数退避重试次数，默认 4（30s→1m→2m→4m）
  *
  * 接入 server.js：
  *   const { startLxAutoFetch } = require('./src/lx-autofetch');
@@ -100,6 +101,9 @@ function startLxAutoFetch({ sandbox, LX_DIR, persistLx, log = console }) {
   const maxBytes = Math.max(1024, Number(process.env.LX_FETCH_MAXBYTES || 8 * 1024 * 1024) || 8 * 1024 * 1024);
   const statePath = path.join(LX_DIR, 'autofetch.json');
   const warn = (...a) => (log.warn ? log.warn(...a) : log(...a));
+  const retryMax = Math.max(0, Number(process.env.LX_RETRY_MAX || 4) || 0);
+  let retryTimer = null;
+  let fails = 0;
 
   async function refresh() {
     if (!urls.length) return;
@@ -117,9 +121,21 @@ function startLxAutoFetch({ sandbox, LX_DIR, persistLx, log = console }) {
         sources: Object.keys(r.sources || {}),
       }, null, 2), 'utf8');
       log(`[lx-autofetch] 已更新音源: ${r.name || ''} (${Object.keys(r.sources || {}).length} 源, ${(Buffer.byteLength(text) / 1024).toFixed(0)}KB) ← ${url}`);
+      fails = 0; // 成功后重置退避
     } catch (e) {
-      warn('[lx-autofetch] 拉取/校验失败，保留现有音源:', e.message);
+      fails++;
+      warn(`[lx-autofetch] 拉取/校验失败，保留现有音源 (${fails} 次):`, e.message);
+      scheduleRetry();
     }
+  }
+
+  function scheduleRetry() {
+    if (fails > retryMax) return;
+    const delay = Math.min(30 * 1000 * Math.pow(2, fails - 1), 8 * 60 * 1000);
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { retryTimer = null; refresh(); }, delay);
+    if (retryTimer.unref) retryTimer.unref();
+    log(`[lx-autofetch] ${Math.round(delay / 1000)}s 后重试 (第 ${fails}/${retryMax} 次)`);
   }
 
   return (async () => {

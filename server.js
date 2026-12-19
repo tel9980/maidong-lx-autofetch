@@ -32,10 +32,19 @@ const museApi = new KtvApi({ debug: false });
 const museUrlCache = new Map();   // no -> { url, at }（CDN 签名会过期，缓存 5 分钟）
 const museUrlInflight = new Map();
 const MUSE_URL_TTL = 5 * 60 * 1000;
+const KW_URL_TTL = 3 * 60 * 1000;
+
+// ----- 可选访问鉴权（默认关闭；设置 ACCESS_TOKEN 后，HTTP 入口都要带 token） -----
+// 局域网通常不用；放公网或共享网络时建议开启。token 走 query 参数 ?token= 或 header X-Access-Token。
+const ACCESS_TOKEN = process.env.ACCESS_TOKEN || '';
+
+// 轻量命中率计数（只统计本进程内的直链解析命中，重启归零）
+const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0 };
 
 function resolveMuseUrl(no) {
   const hit = museUrlCache.get(no);
-  if (hit && Date.now() - hit.at < MUSE_URL_TTL) return Promise.resolve(hit.url);
+  if (hit && Date.now() - hit.at < MUSE_URL_TTL) { stats.museHit++; return Promise.resolve(hit.url); }
+  stats.museMiss++;
   if (museUrlInflight.has(no)) return museUrlInflight.get(no);
   const job = (async () => {
     try {
@@ -102,7 +111,6 @@ startLxAutoFetch({ sandbox, LX_DIR, persistLx }).catch((e) => {
 // 酷我直链缓存：CDN 签名有有效期，缓存 3 分钟；inflight 去重避免同歌并发重复打接口
 const kwUrlCache = new Map();   // `${songId}|${quality}` -> { url, at }
 const kwUrlInflight = new Map();
-const KW_URL_TTL = 3 * 60 * 1000;
 
 function songIdOf(song) {
   return String(song && (song.songId || song.musicId || song.songmid || song.id) || '').replace(/^MUSIC_/i, '');
@@ -111,7 +119,8 @@ function songIdOf(song) {
 async function resolveKwUrlCached(songId, quality) {
   const key = songId + '|' + (quality || '128k');
   const hit = kwUrlCache.get(key);
-  if (hit && Date.now() - hit.at < KW_URL_TTL) return hit.url;
+  if (hit && Date.now() - hit.at < KW_URL_TTL) { stats.kwHit++; return hit.url; }
+  stats.kwMiss++;
   if (kwUrlInflight.has(key)) return kwUrlInflight.get(key);
   const job = (async () => {
     try {
@@ -300,11 +309,19 @@ async function handleApi(req, res, url) {
 
   // ----- 健康 / 音源 -----
   if (p === '/api/v1/health' && req.method === 'GET') {
+    const rate = (h, m) => (h + m > 0) ? Number((h / (h + m)).toFixed(3)) : null;
     return sendJson(res, 200, {
       app: 'maidong-ktv-server', version: VERSION, ready: sandbox.ready,
       live: { channels: liveSource.channels.length, fetchedAt: liveSource.meta.fetchedAt, error: liveSource.meta.error },
       lx: sandbox.currentInfo(),
       uptime: Math.floor(process.uptime()),
+      caches: {
+        museUrl: { entries: museUrlCache.size, hitRate: rate(stats.museHit, stats.museMiss) },
+        kwUrl: { entries: kwUrlCache.size, hitRate: rate(stats.kwHit, stats.kwMiss) },
+        songFiles: (cache.songs && Object.keys(cache.songs).length) || 0,
+        queue: (queue.list && queue.list().length) || 0,
+      },
+      auth: ACCESS_TOKEN ? 'on' : 'off',
     });
   }
   if (p === '/api/v1/sources' && req.method === 'GET') {
@@ -922,6 +939,19 @@ const server = http.createServer((req, res) => {
     res.writeHead(400); res.end(); return;
   }
 
+  // 访问鉴权：设置 ACCESS_TOKEN 后，所有 HTTP 入口（TV/手机/API/流）都要带 token。
+  // 本地回环豁免（方便健康检查 / 本机调试）；局域网 UDP 发现不走 HTTP，不受影响。
+  if (ACCESS_TOKEN) {
+    const remote = req.socket.remoteAddress || '';
+    const local = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    const supplied = url.searchParams.get('token') || req.headers['x-access-token'];
+    if (!local && supplied !== ACCESS_TOKEN) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'unauthorized', hint: '加 ?token= 或 X-Access-Token 头' }));
+      return;
+    }
+  }
+
   // CORS 预检
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -974,7 +1004,24 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[maidong-ktv-server] v${VERSION} listening on http://0.0.0.0:${PORT}`);
   console.log(`  电视端: http://<NAS_IP>:${PORT}/tv   手机端: http://<NAS_IP>:${PORT}/m`);
   console.log(`  曲库卷: ${MUSIC_DIR}   数据卷: ${DATA_DIR}`);
+  if (ACCESS_TOKEN) console.log(`  访问鉴权: 已开启（?token= 或 X-Access-Token）`);
 });
+
+// ---------- 定时清理过期的直链缓存（避免长期运行内存只增不减） ----------
+// 只删过期的成功条目；inflight 里的在途 Promise 不碰（它们自己会 delete）。
+function pruneUrlCache(map, ttl) {
+  const now = Date.now();
+  let n = 0;
+  for (const [k, v] of map) {
+    if (now - v.at >= ttl) { map.delete(k); n++; }
+  }
+  return n;
+}
+setInterval(() => {
+  const a = pruneUrlCache(museUrlCache, MUSE_URL_TTL);
+  const b = pruneUrlCache(kwUrlCache, KW_URL_TTL);
+  if (a || b) console.log(`[housekeeping] 清理过期直链缓存: muse=${a} kw=${b}`);
+}, 10 * 60 * 1000).unref?.();
 
 // ---------- UDP 局域网发现（对齐 ktv-home：18888 广播 + 应答扫描） ----------
 

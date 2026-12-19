@@ -28,8 +28,53 @@ docker compose up -d
 ## 本版优化（v1.2.0+）
 
 - **K 歌**：酷我直链加 3 分钟 TTL 缓存 + inflight 去重，同一首歌并发点歌不会重复打酷我接口；
-  `/api/v1/health` 增加直播频道数 / 拉取时间 / 音源状态 / uptime，方便排查。
+   过期缓存每 10 分钟自动清理，避免长期运行内存只增不减；
+   `/api/v1/health` 增加直播频道数 / 拉取时间 / 音源状态 / uptime / 缓存条目数 / 命中率 / 队列长度，方便排查。
 - **直播**：频道列表支持按名称/分组实时筛选（输入防抖，不丢遥控器焦点）；播放失败自动在当前列表顺延换台（最多 3 次）。
+- **音源自拉**：拉取/校验失败后指数退避快速重试（30s→1m→2m→4m，`LX_RETRY_MAX` 控制，默认 4 次），
+  不再死等 24 小时定时刷新；成功后计数归零。
+- **访问鉴权（可选）**：设置 `ACCESS_TOKEN` 后，电视/手机/API/流都要在 URL 带 `?token=` 或请求头带
+  `X-Access-Token`；本地回环与 UDP 发现不受影响。默认关闭，局域网不必开。
+- **上游更新检查**：`sh check-upstream.sh` 一键对比锁定的上游 commit 与最新 commit，提示是否该升级。
+- **天翼云盘同步**：`cloud-sync.sh` 把云盘挂载目录增量同步进服务卷（详见下方「天翼云盘」一节）。
+
+### 可选环境变量（都设了才有对应行为，默认不影响现有部署）
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `ACCESS_TOKEN` | 打开 HTTP 访问鉴权 | 空（关闭） |
+| `LX_RETRY_MAX` | 音源拉取失败指数退避重试次数 | `4` |
+| `LIVE_PROXY_SECRET` | 固定直播反代签名密钥（建议部署前设随机值） | 每次启动随机 |
+
+电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
+记到 localStorage，之后播放/换台/API 自动带上，不用每次输。
+
+## 天翼云盘（10T 当片源仓库用）
+
+云盘**不直接对电视可见**——电视只认本服务的 HTTP 地址。正确链路是：
+
+```
+天翼云盘 →(WebDAV 挂载 / 官方客户端)→ NAS 本地目录 →(cloud-sync.sh)→ 服务卷 /music + /data → 电视
+```
+
+为什么不能让服务直接读云盘：DSH 的网盘桥接只有 `list/read/search/upload/write` 五个端点，
+其中 `read` 对二进制（歌曲/视频）只返回占位说明，没法下载大文件；所以必须先在系统层把云盘挂成本地目录。
+
+用法：
+
+```bash
+# 1) 群晖/绿联：控制面板 → 挂载远端文件夹 / Cloud Sync，填天翼 WebDAV，挂成 /volume1/cloud/tianyi
+#    或直接跑天翼云盘 Linux 客户端，把同步目录设为 /volume1/cloud/tianyi
+
+# 2) 先预览（不改动任何文件）
+CLOUD_MOUNT=/volume1/cloud/tianyi sh cloud-sync.sh --dry-run
+
+# 3) 确认无误后实际增量同步（--ignore-existing，只补新文件，不覆盖已加工的）
+CLOUD_MOUNT=/volume1/cloud/tianyi sh cloud-sync.sh
+```
+
+云盘里歌曲放 `K歌歌曲/`、音源/索引放 `ktv-data/`（可用 `SONGS_SUBDIR` / `DATA_SUBDIR` 改）。
+同步后到电视端刷新曲库即可看到新歌。建议把第 2 步做成 NAS 定时任务（如每天一次）。
 
 ## 方案 A：手动改服务端源码（不用镜像）
 
