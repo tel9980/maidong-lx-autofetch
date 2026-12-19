@@ -104,8 +104,16 @@ function startLxAutoFetch({ sandbox, LX_DIR, persistLx, log = console }) {
   const retryMax = Math.max(0, Number(process.env.LX_RETRY_MAX || 4) || 0);
   let retryTimer = null;
   let fails = 0;
+  let inflight = null;
 
-  async function refresh() {
+  /** 并发去重：定时器、重试、启动加载撞在一起时复用同一个 in-flight Promise */
+  function refresh() {
+    if (inflight) return inflight;
+    inflight = doRefresh().finally(() => { inflight = null; });
+    return inflight;
+  }
+
+  async function doRefresh() {
     if (!urls.length) return;
     try {
       const { text, url } = await fetchFromAny(urls, { timeout, maxBytes });

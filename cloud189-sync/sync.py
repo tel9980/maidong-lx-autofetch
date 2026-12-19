@@ -13,6 +13,7 @@
 - 可选 webhook 通知（失败必发，成功可选），避免登录过期后静默失败没人知道。
 """
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -249,6 +250,16 @@ def main():
                     default=os.environ.get("PRUNE", "0") == "1",
                     help="清理云盘已删除、本地残留的文件（默认关闭）")
     args = ap.parse_args()
+
+    # 单实例互斥：cron 与手动执行撞车时，后到的直接跳过，避免两个进程写同一个 .part 互相覆盖
+    lock_path = Path(args.data_dir) / ".sync.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"⏭  已有同步进程在跑（{lock_path}），本次跳过。")
+        sys.exit(0)
 
     started = datetime.now().astimezone()
     if not Path(CONFIG).exists():

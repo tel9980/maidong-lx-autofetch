@@ -144,7 +144,14 @@ class LiveSource {
       .map(([name, count]) => ({ name, count }));
   }
 
-  async refresh() {
+  /** 并发去重：定时器、启动加载、手动刷新撞在一起时复用同一个 in-flight Promise */
+  refresh() {
+    if (this._refreshing) return this._refreshing;
+    this._refreshing = this._doRefresh().finally(() => { this._refreshing = null; });
+    return this._refreshing;
+  }
+
+  async _doRefresh() {
     let lastErr = null;
     for (const url of this.urls) {
       try {

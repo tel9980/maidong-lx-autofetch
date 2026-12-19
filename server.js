@@ -16,6 +16,10 @@ const path = require('path');
 const dgram = require('dgram');
 const os = require('os');
 
+// 进程级兜底：单条流/单个请求的异常不允许把整个服务带崩（只记录，继续服务）
+process.on('uncaughtException', (e) => { console.error('[uncaughtException]', e); });
+process.on('unhandledRejection', (e) => { console.error('[unhandledRejection]', e); });
+
 const { LxSandbox } = require('./src/lx-sandbox');
 const kw = require('./src/kw');
 const kwUrl = require('./src/kw-url');
@@ -40,6 +44,42 @@ const ACCESS_TOKEN = process.env.ACCESS_TOKEN || '';
 
 // 轻量命中率计数（只统计本进程内的直链解析命中，重启归零）
 const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0 };
+
+// 慢请求日志阈值（毫秒）；>= 该值或 5xx 的请求会打一行日志
+const SLOW_LOG_MS = Number(process.env.SLOW_LOG_MS || 2000);
+
+// 上游并发控制：避免多台电视同时点歌把 CDN / 磁盘 / ffmpeg 打满
+function createSemaphore(max) {
+  let active = 0;
+  const waiters = [];
+  return {
+    acquire(timeoutMs = 0) {
+      if (active < max) { active++; return Promise.resolve(); }
+      return new Promise((resolve, reject) => {
+        const waiter = { resolve, reject, timer: null };
+        if (timeoutMs > 0) {
+          waiter.timer = setTimeout(() => {
+            const i = waiters.indexOf(waiter);
+            if (i >= 0) { waiters.splice(i, 1); reject(new Error('下载队列繁忙，请稍后重试')); }
+          }, timeoutMs);
+        }
+        waiters.push(waiter);
+      });
+    },
+    release() {
+      const next = waiters.shift();
+      if (next) {
+        if (next.timer) clearTimeout(next.timer);
+        next.resolve(); // 名额直接转交，active 不变
+      } else {
+        active = Math.max(0, active - 1);
+      }
+    },
+    stats() { return { active, waiting: waiters.length, max }; },
+  };
+}
+const downloadSem = createSemaphore(Math.max(1, Number(process.env.MAX_CONCURRENT_DOWNLOADS || 4)));
+const hlsSem = createSemaphore(Math.max(1, Number(process.env.MAX_CONCURRENT_HLS || 2)));
 
 function resolveMuseUrl(no) {
   const hit = museUrlCache.get(no);
@@ -72,6 +112,7 @@ const LX_DIR = path.join(DATA_DIR, 'lx');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(MUSIC_DIR, { recursive: true });
 fs.mkdirSync(LX_DIR, { recursive: true });
+fs.mkdirSync(path.join(MUSIC_DIR, 'ts'), { recursive: true });
 
 // 云盘同步（cloud189-sync）写进 DATA_DIR/sync-status.json 的结果，供 /api/v1/health 展示
 function readSyncStatus() {
@@ -174,12 +215,36 @@ const { HlsCache } = require('./src/hls');
 const ets = require('./src/ets');
 const hlsCache = new HlsCache(process.env.HLS_DIR || path.join(DATA_DIR, 'hls'));
 
+// 启动清理：上次异常退出（kill -9 / 断电 / OOM）遗留的 .part 半截文件，否则磁盘只增不减
+const PART_TTL_HOURS = Number(process.env.PART_TTL_HOURS || 6);
+function cleanupStaleParts(rootDirs, maxAgeMs) {
+  let removed = 0;
+  const walk = (dir, depth) => {
+    if (depth > 4) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const ent of entries) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(p, depth + 1); continue; }
+      if (!ent.name.endsWith('.part')) continue;
+      try {
+        const st = fs.statSync(p);
+        if (Date.now() - st.mtimeMs > maxAgeMs) { fs.unlinkSync(p); removed++; }
+      } catch (_) { /* ignore */ }
+    }
+  };
+  rootDirs.filter(Boolean).forEach((d) => walk(d, 0));
+  if (removed) console.log(`[housekeeping] 启动清理遗留 .part 文件: ${removed} 个`);
+  return removed;
+}
+cleanupStaleParts([MUSIC_DIR, BULK_DIR, process.env.HLS_DIR || path.join(DATA_DIR, 'hls')], PART_TTL_HOURS * 3600 * 1000);
+
 /** 按 muse 编号找 MV 源文件：先查原编号名缓存（music/ts），再查批量下载的「歌手 - 歌名.ts」。 */
-function findMvSource(no) {
+async function findMvSource(no) {
   const entry = bulk.entryByNo(no);
   if (!entry) return null;
   const orig = path.join(TS_DIR, entry.file);
-  if (fs.existsSync(orig) && fs.statSync(orig).size > 0) return orig;
+  if (await statSize(orig) > 0) return orig;
   return bulk.findExistingByMuseFile(entry.file);
 }
 
@@ -227,20 +292,53 @@ function readBody(req, limit = 8 * 1024 * 1024) {
   });
 }
 
-function serveFile(res, filePath, headers = {}) {
+/** 把读流接到响应：读流出错只结束当前连接，不抛出未捕获异常；客户端断开时销毁读流释放 fd。 */
+function pipeStreamToRes(stream, res) {
+  stream.on('error', (e) => {
+    console.error('[static] 读取失败:', e.message);
+    if (!res.destroyed) res.destroy();
+  });
+  res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
+  stream.pipe(res);
+}
+
+/** 异步取文件大小（不存在/不是文件返回 0），避免在请求路径里用 existsSync/statSync 阻塞事件循环。 */
+async function statSize(p) {
+  try {
+    const st = await fs.promises.stat(p);
+    return st.isFile() ? st.size : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function serveFile(req, res, filePath, headers = {}) {
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not Found');
       return;
     }
+    const ext = path.extname(filePath).toLowerCase();
+    const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+    const isHtml = ext === '.html';
+    const common = {
+      'Accept-Ranges': 'bytes',
+      ETag: etag,
+      'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=3600',
+      ...headers,
+    };
+    if (req && req.headers && req.headers['if-none-match'] === etag) {
+      res.writeHead(304, common);
+      res.end();
+      return;
+    }
     res.writeHead(200, {
       'Content-Length': stat.size,
-      'Accept-Ranges': 'bytes',
-      ...headers,
-      'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+      ...common,
+      'Content-Type': MIME[ext] || 'application/octet-stream',
     });
-    fs.createReadStream(filePath).pipe(res);
+    pipeStreamToRes(fs.createReadStream(filePath), res);
   });
 }
 
@@ -262,7 +360,7 @@ function serveMediaFile(req, res, filePath, filename, contentType = 'audio/mpeg'
     if (filename) baseHeaders['Content-Disposition'] = `inline; filename*=UTF-8''${encodeURIComponent(filename)}`;
     if (!range) {
       res.writeHead(200, { ...baseHeaders, 'Content-Length': stat.size });
-      fs.createReadStream(filePath).pipe(res);
+      pipeStreamToRes(fs.createReadStream(filePath), res);
       return;
     }
     const m = String(range).match(/bytes=(\d*)-(\d*)/);
@@ -280,7 +378,7 @@ function serveMediaFile(req, res, filePath, filename, contentType = 'audio/mpeg'
       'Content-Range': `bytes ${start}-${end}/${stat.size}`,
       'Content-Length': end - start + 1,
     });
-    fs.createReadStream(filePath, { start, end }).pipe(res);
+    pipeStreamToRes(fs.createReadStream(filePath, { start, end }), res);
   });
 }
 
@@ -437,7 +535,7 @@ async function handleApi(req, res, url) {
     const file = q.get('file') || '';
     if (!/^[\w\u4e00-\u9fa5\-. ]+\.(ts|ls)$/i.test(file)) return sendJson(res, 400, { error: '非法文件名' });
     const orig = path.join(TS_DIR, file);
-    if (fs.existsSync(orig) && fs.statSync(orig).size > 0) return sendJson(res, 200, { exists: true, file });
+    if (await statSize(orig) > 0) return sendJson(res, 200, { exists: true, file });
     const friendly = bulk.findExistingByMuseFile(file);
     if (friendly) return sendJson(res, 200, { exists: true, file: path.basename(friendly) });
     return sendJson(res, 200, { exists: false });
@@ -455,21 +553,7 @@ async function handleApi(req, res, url) {
     const page = Math.max(1, Number(q.get('page') || 1));
     const pageSize = Math.min(Math.max(1, Number(q.get('pageSize') || 30)), 100);
     const keyword = (q.get('keyword') || '').trim().toLowerCase();
-    const onDisk = new Set();
-    for (const dir of [BULK_DIR, path.join(MUSIC_DIR, 'ts')]) {
-      try {
-        for (const f of fs.readdirSync(dir)) {
-          if (!f.endsWith('.part')) onDisk.add(f);
-        }
-      } catch (_) {}
-    }
-    // 目录条目 file=muse 原名；落盘名是「歌手 - 歌名.ts」→ 用候选名集合比对
-    const all = bulk.catalogEntries().filter((e) => {
-      if (onDisk.has(e.file)) return true;
-      const base = `${bulk.safeName(e.singer || '未知歌手')} - ${bulk.safeName(e.title)}`;
-      return [base, `${base} [${e.no}]`, `${base} [${e.no}]b2`, `${base} [${e.no}]b3`, `${base} [${e.no}]b4`, `${base} [${e.no}]b5`]
-        .some((c) => onDisk.has(c + '.ts'));
-    });
+    const all = tsLibraryAll();
     const filtered = keyword
       ? all.filter((e) => ((e.title || '') + ' ' + (e.singer || '')).toLowerCase().includes(keyword))
       : all;
@@ -561,7 +645,7 @@ async function handleApi(req, res, url) {
     const singer = String(entry.singer || '');
     // 服务器已缓存该 MV → 直接入队视频条目（网页端 hls.js 播放，天然支持进度/切歌）；
     // 同时按「歌名 歌手」搜酷我拿 songId/musicInfo，歌词面板照常工作。
-    const mvSrc = findMvSource(no);
+    const mvSrc = await findMvSource(no);
     if (mvSrc) {
       const museEntry = bulk.entryByNo(no) || {};
       const base = {
@@ -647,8 +731,9 @@ function handleStream(req, res, url) {
       cache.registerFile(song, file, lrcText);
     } catch (e) {
       console.error('[stream] 代理缓存失败:', e.message);
-      if (!res.headersSent) sendJson(res, 502, { error: '拉取失败: ' + e.message });
-      else res.end();
+      const busy = /队列繁忙/.test(e.message || '');
+      if (!res.headersSent) sendJson(res, busy ? 503 : 502, { error: '拉取失败: ' + e.message });
+      else if (!res.destroyed) res.end();
     } finally {
       cache.activeSongs.delete(song.songId);
     }
@@ -661,8 +746,19 @@ function handleStream(req, res, url) {
 /**
  * 代理并缓存：从 remoteUrl 拉流，转发给客户端的同时写入 targetPath(.part)，
  * 完成后原子改名。客户端中途断开（切歌）不中断后台落盘。
+ * 并发上限由 downloadSem 控制，超出的请求最多排队 DOWNLOAD_QUEUE_TIMEOUT 毫秒。
  */
-function proxyAndCache(remoteUrl, res, opts = {}) {
+async function proxyAndCache(remoteUrl, res, opts = {}) {
+  const queueTimeout = Math.max(0, Number(process.env.DOWNLOAD_QUEUE_TIMEOUT || 30_000));
+  await downloadSem.acquire(queueTimeout);
+  try {
+    return await proxyAndCacheInner(remoteUrl, res, opts);
+  } finally {
+    downloadSem.release();
+  }
+}
+
+function proxyAndCacheInner(remoteUrl, res, opts = {}) {
   return new Promise((resolve, reject) => {
     const targetPath = opts.targetPath;
     const doGet = (u, redirectsLeft) => {
@@ -701,44 +797,71 @@ function proxyAndCache(remoteUrl, res, opts = {}) {
           res.writeHead(200, headers);
         }
         let clientGone = false;
-        res.on('close', () => { clientGone = true; });
+        let settled = false;   // finish() 只允许进入一次
+        let writeDone = false; // afterWrite() 只允许进入一次
+        let backOut = false, backRes = false, upstreamPaused = false;
+        const pauseUp = () => { if (!upstreamPaused) { upstreamPaused = true; upRes.pause(); } };
+        const maybeResume = () => { if (upstreamPaused && !backOut && !backRes) { upstreamPaused = false; upRes.resume(); } };
+        res.on('close', () => { clientGone = true; backRes = false; maybeResume(); });
         upRes.on('data', (chunk) => {
-          if (out) out.write(chunk);
-          if (!clientGone && !res.destroyed) res.write(chunk); // 局域网场景不做背压反压
+          // 背压：写盘或写客户端跟不上就暂停上游，避免内存堆积
+          if (out && !out.destroyed && !out.write(chunk)) {
+            backOut = true; pauseUp();
+            out.once('drain', () => { backOut = false; maybeResume(); });
+          }
+          if (!clientGone && !res.destroyed && !res.write(chunk)) {
+            backRes = true; pauseUp();
+            res.once('drain', () => { backRes = false; maybeResume(); });
+          }
         });
+        if (out) {
+          out.on('error', (e) => {
+            console.error('[proxy] 写盘失败:', e.message);
+            try { upRes.destroy(); } catch (_) { /* ignore */ }
+            if (settled) afterWrite(e); else finish(e);
+          });
+        }
         upRes.on('error', finish);
         upRes.on('end', () => finish(null));
+
         function finish(err) {
-          if (out) {
-            out.end(() => {
-              if (err && !clientGone) {
-                try { fs.unlinkSync(`${targetPath}.part`); } catch (_) { /* ignore */ }
-                return reject(err);
-              }
-              if (targetPath) {
-                (async () => {
-                  try {
-                    if (opts.normalize) {
-                      // 官方 E/ts（私有头 / AES 分段加密）→ 标准 TS，缓存里只存标准格式
-                      try { await ets.normalizeFile(`${targetPath}.part`); }
-                      catch (ne) { console.error('[ets] 规范化失败，保留原始缓存:', ne.message); }
-                    }
-                    fs.renameSync(`${targetPath}.part`, targetPath);
-                  } catch (e) {
-                    if (!clientGone) return reject(e);
-                    return;
-                  }
-                  resolve();
-                  if (!clientGone) res.end();
-                })();
-                return;
-              }
-            });
+          if (settled) return;
+          settled = true;
+          if (out && !out.destroyed && !out.writableEnded) {
+            out.end(() => afterWrite(err));
           } else {
-            if (err && !clientGone) return reject(err);
-            resolve();
-            if (!clientGone) res.end();
+            afterWrite(err);
           }
+        }
+
+        function afterWrite(err) {
+          if (writeDone) return;
+          writeDone = true;
+          if (err) {
+            if (out) { try { fs.unlinkSync(`${targetPath}.part`); } catch (_) { /* ignore */ } }
+            if (!clientGone && !res.destroyed) { try { res.destroy(); } catch (_) { /* ignore */ } }
+            return reject(err);
+          }
+          if (targetPath) {
+            (async () => {
+              try {
+                if (opts.normalize) {
+                  // 官方 E/ts（私有头 / AES 分段加密）→ 标准 TS，缓存里只存标准格式
+                  try { await ets.normalizeFile(`${targetPath}.part`); }
+                  catch (ne) { console.error('[ets] 规范化失败，保留原始缓存:', ne.message); }
+                }
+                fs.renameSync(`${targetPath}.part`, targetPath);
+              } catch (e) {
+                try { fs.unlinkSync(`${targetPath}.part`); } catch (_) { /* ignore */ }
+                return reject(e);
+              }
+              resolve();
+              if (!clientGone && !res.destroyed) res.end();
+            })();
+            return;
+          }
+          resolve();
+          if (!clientGone && !res.destroyed) res.end();
         }
         } catch (err) {
           try { upRes.destroy(); } catch (_) { /* ignore */ }
@@ -758,20 +881,53 @@ function proxyAndCache(remoteUrl, res, opts = {}) {
 const TS_DIR = path.join(MUSIC_DIR, 'ts');
 const tsInflight = new Map(); // filename -> Promise
 
+// /api/v1/library/ts 的目录扫描结果按目录 mtime 缓存：上万首时避免每次翻页都同步 readdir
+const tsLibCache = { sig: '', all: [] };
+function tsLibraryAll() {
+  const dirs = [BULK_DIR, path.join(MUSIC_DIR, 'ts')];
+  const entries = bulk.catalogEntries();
+  const sig = dirs.map((d) => { try { return fs.statSync(d).mtimeMs; } catch (_) { return 0; } }).join('|')
+    + '|' + entries.length;
+  if (tsLibCache.sig === sig) return tsLibCache.all;
+  const onDisk = new Set();
+  for (const dir of dirs) {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.part')) onDisk.add(f);
+      }
+    } catch (_) {}
+  }
+  // 目录条目 file=muse 原名；落盘名是「歌手 - 歌名.ts」→ 用候选名集合比对
+  const all = entries.filter((e) => {
+    if (onDisk.has(e.file)) return true;
+    const base = `${bulk.safeName(e.singer || '未知歌手')} - ${bulk.safeName(e.title)}`;
+    return [base, `${base} [${e.no}]`, `${base} [${e.no}]b2`, `${base} [${e.no}]b3`, `${base} [${e.no}]b4`, `${base} [${e.no}]b5`]
+      .some((c) => onDisk.has(c + '.ts'));
+  });
+  tsLibCache.sig = sig;
+  tsLibCache.all = all;
+  return all;
+}
+
 /** 网页端 MV 播放：/hls/<no>/index.m3u8 与分片。首次访问触发 ffmpeg 转封装（copy，秒级）。 */
 async function handleHls(req, res, no, file) {
-  const src = findMvSource(no);
+  const src = await findMvSource(no);
   if (!src) return sendJson(res, 404, { error: '服务器未缓存该 MV' });
   if (file === 'index.m3u8') {
     let playlist;
+    await hlsSem.acquire(60_000);
     try {
-      playlist = await hlsCache.ensure(src, no);
-    } catch (e) {
-      // 旧缓存可能是带头/加密的官方 E/ts：规范化后重试一次
-      const norm = await ets.normalizeFile(src);
-      if (!norm.changed) throw e;
-      console.log(`[hls] 源文件已规范化(${norm.decrypted ? '解密' : '剥头'})，重试转封装: ${src}`);
-      playlist = await hlsCache.ensure(src, no);
+      try {
+        playlist = await hlsCache.ensure(src, no);
+      } catch (e) {
+        // 旧缓存可能是带头/加密的官方 E/ts：规范化后重试一次
+        const norm = await ets.normalizeFile(src);
+        if (!norm.changed) throw e;
+        console.log(`[hls] 源文件已规范化(${norm.decrypted ? '解密' : '剥头'})，重试转封装: ${src}`);
+        playlist = await hlsCache.ensure(src, no);
+      }
+    } finally {
+      hlsSem.release();
     }
     return serveMediaFile(req, res, playlist, no + '.m3u8', 'application/vnd.apple.mpegurl');
   }
@@ -788,12 +944,11 @@ async function handleTs(req, res, filename, query) {
   if (!/^[\w\u4e00-\u9fa5\-. ]+\.(ts|ls)$/i.test(filename)) {
     return sendJson(res, 400, { error: '非法文件名' });
   }
-  fs.mkdirSync(TS_DIR, { recursive: true });
   const target = path.join(TS_DIR, filename);
 
   // 1) NAS 缓存命中 → 局域网直接服务（支持 Range 断点续传）
   //    优先查 muse.db 原名文件（app 点歌缓存），再回查「歌手 - 歌名.ts」（全库批量下载落盘名）
-  if (fs.existsSync(target) && fs.statSync(target).size > 0) {
+  if (await statSize(target) > 0) {
     return serveMediaFile(req, res, target, filename, tsContentType(filename));
   }
   const friendly = bulk.findExistingByMuseFile(filename);
@@ -811,7 +966,7 @@ async function handleTs(req, res, filename, query) {
   const inflight = tsInflight.get(filename);
   if (inflight) {
     try { await inflight; } catch (_) { /* ignore */ }
-    if (fs.existsSync(target) && fs.statSync(target).size > 0) {
+    if (await statSize(target) > 0) {
       return serveMediaFile(req, res, target, filename, tsContentType(filename));
     }
     return sendJson(res, 502, { error: 'NAS 代下载失败，请重试' });
@@ -823,14 +978,15 @@ async function handleTs(req, res, filename, query) {
   try {
     console.log(`[ts] 缓存未命中，代下载: ${filename}`);
     await proxyAndCache(src, res, { targetPath: target, contentType: tsContentType(filename), normalize: true });
-    const size = fs.existsSync(target) ? fs.statSync(target).size : 0;
+    const size = await statSize(target);
     console.log(`[ts] 已缓存: ${filename} (${(size / 1024 / 1024).toFixed(1)}MB)`);
     done();
   } catch (e) {
     fail(e);
     console.error(`[ts] 代下载失败: ${filename}`, e.message);
-    if (!res.headersSent) sendJson(res, 502, { error: '代下载失败: ' + e.message });
-    else res.end();
+    const busy = /队列繁忙/.test(e.message || '');
+    if (!res.headersSent) sendJson(res, busy ? 503 : 502, { error: '代下载失败: ' + e.message });
+    else if (!res.destroyed) res.end();
   } finally {
     tsInflight.delete(filename);
   }
@@ -932,15 +1088,15 @@ function handleLiveHls(req, res, upstream, sig) {
 
 function handleStatic(req, res, url) {
   const p = url.pathname;
-  if (p === '/' || p === '/tv') return serveFile(res, path.join(WEB_DIR, 'tv', 'index.html'));
-  if (p === '/m') return serveFile(res, path.join(WEB_DIR, 'm', 'index.html'));
+  if (p === '/' || p === '/tv') return serveFile(req, res, path.join(WEB_DIR, 'tv', 'index.html'));
+  if (p === '/m') return serveFile(req, res, path.join(WEB_DIR, 'm', 'index.html'));
   if (p.startsWith('/tv/')) {
     const rel = p.slice('/tv/'.length).replace(/\.\./g, '');
-    return serveFile(res, path.join(WEB_DIR, 'tv', rel));
+    return serveFile(req, res, path.join(WEB_DIR, 'tv', rel));
   }
   if (p.startsWith('/m/')) {
     const rel = p.slice('/m/'.length).replace(/\.\./g, '');
-    return serveFile(res, path.join(WEB_DIR, 'm', rel));
+    return serveFile(req, res, path.join(WEB_DIR, 'm', rel));
   }
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not Found');
@@ -953,6 +1109,15 @@ const server = http.createServer((req, res) => {
   } catch (_) {
     res.writeHead(400); res.end(); return;
   }
+
+  // 慢请求日志：超过 SLOW_LOG_MS（默认 2000ms）才打一行，方便发现卡顿来源
+  const reqStart = Date.now();
+  res.on('finish', () => {
+    const ms = Date.now() - reqStart;
+    if (ms >= SLOW_LOG_MS || res.statusCode >= 500) {
+      console.log(`[slow] ${req.method} ${url.pathname} ${ms}ms ${res.statusCode}`);
+    }
+  });
 
   // 访问鉴权：设置 ACCESS_TOKEN 后，所有 HTTP 入口（TV/手机/API/流）都要带 token。
   // 本地回环豁免（方便健康检查 / 本机调试）；局域网 UDP 发现不走 HTTP，不受影响。
@@ -1010,7 +1175,8 @@ const server = http.createServer((req, res) => {
   if (hlsMatch && req.method === 'GET') {
     handleHls(req, res, hlsMatch[1], hlsMatch[2] || 'index.m3u8').catch((e) => {
       console.error('[hls]', e);
-      if (!res.headersSent) sendJson(res, 500, { error: e.message });
+      const busy = /队列繁忙/.test(e.message || '');
+      if (!res.headersSent) sendJson(res, busy ? 503 : 500, { error: e.message });
     });
     return;
   }

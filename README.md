@@ -168,6 +168,11 @@ docker compose up -d
 | `LX_RETRY_MAX` | 音源拉取失败指数退避重试次数 | `4` |
 | `LIVE_PROXY_SECRET` | 固定直播反代签名密钥（建议部署前设随机值） | 每次启动随机 |
 | `PUID` / `PGID` | 以指定 uid/gid 运行容器（非 root） | `0`（root） |
+| `MAX_CONCURRENT_DOWNLOADS` | 同时进行的「边下边存」代理下载上限（防多台电视同时点歌打满 CDN/磁盘） | `4` |
+| `DOWNLOAD_QUEUE_TIMEOUT` | 排队超过该毫秒数直接返回 503「下载队列繁忙」 | `30000` |
+| `MAX_CONCURRENT_HLS` | 同时进行的 MV→HLS 转封装上限（ffmpeg 进程数） | `2` |
+| `PART_TTL_HOURS` | 启动时清理超过该小时数的遗留 `.part` 半截文件 | `6` |
+| `SLOW_LOG_MS` | 请求耗时 ≥ 该毫秒数（或 5xx）时打一行 `[slow]` 日志 | `2000` |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
 记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。

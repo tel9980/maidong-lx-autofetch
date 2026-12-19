@@ -27,6 +27,16 @@ jobs:
           node --check server.js
           for f in src/*.js web-tv/assets/*.js; do node --check "$f"; done
 
+      - name: Python syntax check + sync 单测
+        run: |
+          python3 -m py_compile cloud189-sync/sync.py
+          python3 -m unittest discover -s cloud189-sync -p 'test_*.py' -v
+
+      - name: Compose 配置校验
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.cloud189.yml config -q
+
       - name: Read version from server.js
         id: ver
         run: echo "version=$(sed -n "s/^const VERSION = '\(.*\)';/\1/p" server.js | head -n1)" >> "$GITHUB_OUTPUT"

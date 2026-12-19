@@ -5,6 +5,11 @@ services:
     container_name: maidong-lx
     restart: unless-stopped
     network_mode: host
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       PORT: "8080"
       DISCOVERY_PORT: "18888"
