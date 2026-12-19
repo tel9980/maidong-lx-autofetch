@@ -1,0 +1,9 @@
+# 临时下载的上游文件与测试样本，不入库
+.test/
+# 运行时生成的数据卷
+data/
+music/
+node_modules/
+__pycache__/
+*.pyc
+.tmp

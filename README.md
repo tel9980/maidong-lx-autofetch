@@ -1,0 +1,87 @@
+# maidong-ktv 音源自动拉取 + 电视直播（对接 tel9980/LunaTV-config）
+
+让 [Mrtangji/maidong-ktv](https://github.com/Mrtangji/maidong-ktv) 服务端启动时自己拉取
+[tel9980/LunaTV-config](https://github.com/tel9980/LunaTV-config) 每周更新的 `lx.js` 和 `live.m3u`，
+不再需要手动粘贴脚本。音源拉取后校验通过才替换（失败保留现有）；直播订阅解析成频道表，电视端多一个「📺 直播」入口。
+
+## 方案 A：改服务端（推荐，能定时自动刷新）
+
+1. 把本目录的 `server.js` **直接覆盖** 你服务端项目根目录的 `server.js`（已改好，版本号 1.1.1，
+   含音源自动拉取 + 直播支持，从上游 master 生成并通过 `node --check`）。原始文件另存为 `server.js.bak-autofetch`。
+2. 把 `src/lx-autofetch.js` 和 `src/live-source.js` 复制到你服务端项目的 `src/` 目录。
+   把 `web/tv/index.html`（本目录的 `tv.html`）复制到服务端项目的 `web/tv/index.html`（电视端直播入口）。
+
+   > 若你想自己打补丁而不用现成文件：`python3 patch_server.py /你的路径/maidong-ktv/server.js`
+   > （幂等，会自动备份）。版本号改成 1.1.1 是为了在 `/api/v1/health` 里确认新代码生效。
+3. 在 `docker-compose.nas.yml` 的 `environment:` 里加：
+
+   ```yaml
+   - LX_SOURCE_URL=https://raw.githubusercontent.com/tel9980/LunaTV-config/main/lx.js,https://hy.663.de5.net/lx/lx.js
+   - LX_REFRESH_HOURS=24
+   - LIVE_SOURCE_URL=https://raw.githubusercontent.com/tel9980/LunaTV-config/main/live.m3u,https://hy.663.de5.net/live.m3u
+   - LIVE_REFRESH_HOURS=24
+   - LIVE_PROXY_SECRET=换成一个随机字符串          # 固定反代签名密钥，避免重启后签名失效（可选但推荐）
+   ```
+
+   前两个是 LX 音源地址（按顺序回退：GitHub 静态备份证书正常、内容权威；Cloudflare 在线导入地址备用）。
+   后两个是直播订阅地址（同样顺序回退）。GitHub raw 打头是因为 Cloudflare 域名 `hy.663.de5.net`
+   的部分证书 CN 是 jsdelivr.net，本机校验会失败；GitHub raw 更稳。
+4. 重建并重启容器：
+
+   ```bash
+   docker compose -f docker-compose.nas.yml up -d --build
+   docker logs -f maidong-ktv
+   ```
+
+看到 `[lx-autofetch] 已更新音源: 洛雪聚合音源（路线 B · 在线导入版） (5 源, 947KB)` 和
+`[live] 已更新 2163 个频道，43 个分组` 就成了。
+
+## 电视直播（方案 A 自带）
+
+直播订阅 `live.m3u` 由上面第 3 步的 `LIVE_SOURCE_URL` 自动拉取，约 2163 个频道 / 43 个分组
+（原始订阅 2221 条，按播放 URL 去重掉 58 条重复；央视/卫视/港澳台/各省/电影/体育/少儿等），服务端每 `LIVE_REFRESH_HOURS` 小时刷新一次，
+解析结果缓存在 `data/live/channels.json`（服务重启后先读缓存、后台再更新，断网也能看缓存频道表）。
+
+- 电视端首页多一张「📺 直播」卡片，点击进入：顶部是分组选择条，中间是频道列表（每页 20 个，
+  按遥控器方向键选台、Enter 播放），左侧小窗用 hls.js 播放。返回主页自动停播。
+- 播放走服务端反代 `/live/hls?url=<频道地址>`：只放行频道表内的 URL（防 SSRF），跟随上游 3xx
+  跳转（最多 5 次），并把 m3u8 里的相对分片 / KEY / MAP 地址改写成带 HMAC 签名的绝对代理地址，
+  这样第三方源用相对路径也能正常播。签名密钥可用环境变量 `LIVE_PROXY_SECRET` 固定（跨重启有效），
+  不设则每次启动随机生成。
+- 相关接口：`GET /api/v1/live/channels?group=央视&keyword=CCTV&limit=3000` 看频道表；
+  `POST /api/v1/live/refresh` 手动强制刷新。
+- 说明：很多频道源是第三方公开 m3u8，稳定性取决于上游；个别台播不出来属正常，换一个即可。
+
+## 方案 B：不改镜像（用现有 API 热更新）
+
+如果你用的是预构建镜像、不想改源码，把 `lx-refresh.sh` 放到 NAS 上，在 NAS 的「定时任务 /
+计划任务」里设每天跑一次：
+
+```bash
+sh /你的路径/lx-refresh.sh
+```
+
+脚本拉取 `lx.js` 后 POST 到 `/api/v1/lx/import` —— 这个接口本身就会 `sandbox.load()` 校验并
+持久化到 `/data/lx/script.js`，立即生效、不用重启容器。
+
+> 方案 B 依赖容器里的 `curl` 和 `python3`。若镜像里没有（node:22-alpine 默认没有 python3），
+> 用方案 A，或把脚本改成 node 版。
+
+## 验证
+
+```bash
+curl http://127.0.0.1:8080/api/v1/health              # version 应为 1.1.1，ready: true
+curl http://127.0.0.1:8080/api/v1/lx/current           # 看 name / sources / hash
+curl http://127.0.0.1:8080/api/v1/live/channels | head -c 300   # 看直播频道表
+cat /vol1/1000/docker/maidong-ktv/data/lx/autofetch.json        # 音源拉取时间、来源 URL、源数量
+cat /vol1/1000/docker/maidong-ktv/data/live/channels.json | head -c 300  # 直播缓存
+```
+
+手机 `http://NAS_IP:8080/m` 搜一首歌点播，能出播放地址就通了。
+电视 `http://NAS_IP:8080/tv` 首页点「📺 直播」，能选台出画面就通了。
+
+## 注意
+
+- 聚合源带试听片段过滤（`minSeconds: 90`）和 Range 探活，解析会比单源慢一点，属于正常。
+- 若某些平台播放失败，是聚合源里的子源直链失效，等它周日自动重测即可；急的话换静态备份地址。
+- 手动导入仍然可用：POST `/api/v1/lx/import` 会覆盖自动拉取的脚本；下次定时刷新会再覆盖回来。
