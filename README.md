@@ -4,15 +4,42 @@
 [tel9980/LunaTV-config](https://github.com/tel9980/LunaTV-config) 每周更新的 `lx.js` 和 `live.m3u`，
 不再需要手动粘贴脚本。音源拉取后校验通过才替换（失败保留现有）；直播订阅解析成频道表，电视端多一个「📺 直播」入口。
 
-## 方案 A：改服务端（推荐，能定时自动刷新）
+## 快速开始：Docker 镜像（推荐，NAS 上直接 pull）
 
-1. 把本目录的 `server.js` **直接覆盖** 你服务端项目根目录的 `server.js`（已改好，版本号 1.1.1，
+本仓库已配好 GitHub Actions，每次 push 自动构建镜像推到 GHCR。NAS 上不用自己构建：
+
+```bash
+docker pull ghcr.io/tel9980/maidong-lx-autofetch:latest
+docker login ghcr.io -u <你的GitHub用户名>   # 私有仓库需要先登录，token 在 GitHub Settings → Developer settings → PAT（包读权限）
+```
+
+把本仓库的 `docker-compose.yml` 放到 NAS 上，改一下 `LIVE_PROXY_SECRET`（用 `openssl rand -hex 16` 生成），然后：
+
+```bash
+docker compose up -d
+```
+
+镜像里已包含上游完整源码（`server.js` + `src/` + `web/`）+ 本仓库补丁（音源自拉、直播、K 歌/直播优化），
+上游版本锁定在固定 commit（`3c7b4c853`），可复现。构建方式见 `Dockerfile`（多阶段：clone 上游 → 补丁覆盖）。
+
+> 想本地自行构建也可以：`docker compose build`（把 compose 里的 `image:` 换成 `build: .`），
+> 需要本机有 git + ffmpeg（Dockerfile 会自动装）。
+
+## 本版优化（v1.2.0+）
+
+- **K 歌**：酷我直链加 3 分钟 TTL 缓存 + inflight 去重，同一首歌并发点歌不会重复打酷我接口；
+  `/api/v1/health` 增加直播频道数 / 拉取时间 / 音源状态 / uptime，方便排查。
+- **直播**：频道列表支持按名称/分组实时筛选（输入防抖，不丢遥控器焦点）；播放失败自动在当前列表顺延换台（最多 3 次）。
+
+## 方案 A：手动改服务端源码（不用镜像）
+
+1. 把本目录的 `server.js` **直接覆盖** 你服务端项目根目录的 `server.js`（已改好，版本号 1.2.0，
    含音源自动拉取 + 直播支持，从上游 master 生成并通过 `node --check`）。原始文件另存为 `server.js.bak-autofetch`。
 2. 把 `src/lx-autofetch.js` 和 `src/live-source.js` 复制到你服务端项目的 `src/` 目录。
    把 `web/tv/index.html`（本目录的 `tv.html`）复制到服务端项目的 `web/tv/index.html`（电视端直播入口）。
 
    > 若你想自己打补丁而不用现成文件：`python3 patch_server.py /你的路径/maidong-ktv/server.js`
-   > （幂等，会自动备份）。版本号改成 1.1.1 是为了在 `/api/v1/health` 里确认新代码生效。
+   > （幂等，会自动备份）。版本号改成 1.2.0 是为了在 `/api/v1/health` 里确认新代码生效。
 3. 在 `docker-compose.nas.yml` 的 `environment:` 里加：
 
    ```yaml
@@ -70,7 +97,7 @@ sh /你的路径/lx-refresh.sh
 ## 验证
 
 ```bash
-curl http://127.0.0.1:8080/api/v1/health              # version 应为 1.1.1，ready: true
+curl http://127.0.0.1:8080/api/v1/health              # version 1.2.0，ready:true，live.channels>0
 curl http://127.0.0.1:8080/api/v1/lx/current           # 看 name / sources / hash
 curl http://127.0.0.1:8080/api/v1/live/channels | head -c 300   # 看直播频道表
 cat /vol1/1000/docker/maidong-ktv/data/lx/autofetch.json        # 音源拉取时间、来源 URL、源数量

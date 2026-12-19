@@ -1,0 +1,14 @@
+# 构建上下文里不需要的东西
+.git
+.github
+.test
+data
+music
+node_modules
+__pycache__
+*.pyc
+*.md
+*.bak-autofetch
+patch_*.py
+lx-refresh.sh
+docker-compose*.yml

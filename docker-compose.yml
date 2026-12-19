@@ -1,0 +1,20 @@
+services:
+  maidong-lx:
+    image: ghcr.io/tel9980/maidong-lx-autofetch:latest
+    # 本地自行构建可改成：build: .
+    container_name: maidong-lx
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PORT: "8080"
+      DISCOVERY_PORT: "18888"
+      MUSIC_DIR: /music
+      DATA_DIR: /data
+      # 固定签名密钥：局域网设备用 /live/hls 反代时必须设置（可用 openssl rand -hex 16 生成）
+      LIVE_PROXY_SECRET: "change-me-to-a-random-hex"
+      LX_REFRESH_HOURS: "6"
+      LIVE_REFRESH_HOURS: "24"
+    volumes:
+      - ./music:/music
+      - ./data:/data
+      - ./mv:/mv        # 可选：muse.db 批量下载的 MV

@@ -52,7 +52,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -99,12 +99,36 @@ startLxAutoFetch({ sandbox, LX_DIR, persistLx }).catch((e) => {
 
 // ---------- 统一直链解析：内置酷我优先（免 LX 脚本），失败回退 LX ----------
 
+// 酷我直链缓存：CDN 签名有有效期，缓存 3 分钟；inflight 去重避免同歌并发重复打接口
+const kwUrlCache = new Map();   // `${songId}|${quality}` -> { url, at }
+const kwUrlInflight = new Map();
+const KW_URL_TTL = 3 * 60 * 1000;
+
 function songIdOf(song) {
   return String(song && (song.songId || song.musicId || song.songmid || song.id) || '').replace(/^MUSIC_/i, '');
 }
 
+async function resolveKwUrlCached(songId, quality) {
+  const key = songId + '|' + (quality || '128k');
+  const hit = kwUrlCache.get(key);
+  if (hit && Date.now() - hit.at < KW_URL_TTL) return hit.url;
+  if (kwUrlInflight.has(key)) return kwUrlInflight.get(key);
+  const job = (async () => {
+    try {
+      const url = await kwUrl.resolveKwUrl(songId, quality);
+      // 只缓存成功结果；失败(接口风控/变动)不缓存，下次点歌可重试
+      if (url) kwUrlCache.set(key, { url, at: Date.now() });
+      return url;
+    } finally {
+      kwUrlInflight.delete(key);
+    }
+  })();
+  kwUrlInflight.set(key, job);
+  return job;
+}
+
 async function resolveSongUrl(song) {
-  const viaKw = await kwUrl.resolveKwUrl(songIdOf(song), song && song.quality);
+  const viaKw = await resolveKwUrlCached(songIdOf(song), song && song.quality);
   if (viaKw) return viaKw;
   if (sandbox.ready) return sandbox.resolveMusicUrl(song && song.musicInfo, (song && song.quality) || '128k');
   return null;
@@ -276,7 +300,12 @@ async function handleApi(req, res, url) {
 
   // ----- 健康 / 音源 -----
   if (p === '/api/v1/health' && req.method === 'GET') {
-    return sendJson(res, 200, { app: 'maidong-ktv-server', version: VERSION, ready: sandbox.ready });
+    return sendJson(res, 200, {
+      app: 'maidong-ktv-server', version: VERSION, ready: sandbox.ready,
+      live: { channels: liveSource.channels.length, fetchedAt: liveSource.meta.fetchedAt, error: liveSource.meta.error },
+      lx: sandbox.currentInfo(),
+      uptime: Math.floor(process.uptime()),
+    });
   }
   if (p === '/api/v1/sources' && req.method === 'GET') {
     return sendJson(res, 200, {

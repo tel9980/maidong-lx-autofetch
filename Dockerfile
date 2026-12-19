@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+# 两种镜像构建方式：
+#   A) 本仓库只含补丁文件 -> 用本 Dockerfile 从上游固定 commit 拉完整源码再覆盖补丁
+#   B) 已经把上游源码合进本仓库 -> 可直接用上游的 3 行 Dockerfile
+# 这里采用 A，保持本仓库精简、镜像可复现。
+
+FROM node:22-alpine AS upstream
+
+# 上游固定版本（可复现）。升级时只需改这个 ARG。
+ARG UPSTREAM_REPO=https://github.com/Mrtangji/maidong-ktv.git
+ARG UPSTREAM_COMMIT=3c7b4c8537494d235616ebd07e642c3804b6514e
+
+RUN apk add --no-cache git ffmpeg \
+ && git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /upstream \
+ && cd /upstream \
+ && git checkout "$UPSTREAM_COMMIT" \
+ && rm -rf .git
+
+FROM node:22-alpine
+
+WORKDIR /app
+
+# 从上游阶段拿完整运行所需源码（src/ + web/；server.js 用本仓库补丁版覆盖）
+COPY --from=upstream /upstream/src ./src
+COPY --from=upstream /upstream/web ./web
+
+# 用本仓库的补丁覆盖：服务端、两个新增模块、电视端页面
+COPY server.js ./server.js
+COPY src/live-source.js ./src/live-source.js
+COPY src/lx-autofetch.js ./src/lx-autofetch.js
+COPY tv.html ./web/tv/index.html
+
+RUN apk add --no-cache ffmpeg \
+ && mkdir -p /music /data /mv
+
+ENV PORT=8080 \
+    DISCOVERY_PORT=18888 \
+    MUSIC_DIR=/music \
+    DATA_DIR=/data \
+    NODE_ENV=production
+
+EXPOSE 8080
+EXPOSE 18888/udp
+
+VOLUME /music /data
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "require('http').get('http://127.0.0.1:'+process.env.PORT+'/api/v1/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
+
+CMD ["node", "server.js"]

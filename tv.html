@@ -389,6 +389,9 @@
     </div>
     <div id="subCats" data-page-node-id="6p9BlxOoxADuWiyoe02ONK"></div>
     <div id="liveCats" style="display:none;margin-top:10px"></div>
+    <div id="liveSearch" style="display:none;margin:8px 10px 0;height:32px">
+      <input id="liveKeywordInput" placeholder="筛选频道名 / 分组" style="width:100%;height:32px;box-sizing:border-box;background:rgba(10,8,26,.6);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:6px;padding:0 10px;font-size:14px">
+    </div>
     <div id="liveList" style="display:none;flex:1;margin-top:8px;overflow-y:auto;padding:6px 10px;background:rgba(10,8,26,.45);border-radius:6px"></div>
     <div id="livePager">
       <div class="pager focusable" id="livePrev">上一页</div>
@@ -507,6 +510,7 @@ function showSub(name, title) {
   $('#pager').style.display = 'none';
   const live = (name === 'live');
   $('#liveCats').style.display = live ? 'flex' : 'none';
+  $('#liveSearch').style.display = live ? 'block' : 'none';
   $('#liveList').style.display = live ? 'block' : 'none';
   $('#livePager').style.display = live ? 'flex' : 'none';
   $('#liveVideo').style.display = 'none';
@@ -1192,7 +1196,8 @@ async function loadLiveChannels() {
     liveChannels = data.channels || [];
     liveGroups = data.groups || [];
     liveMeta = data.meta || {};
-    liveGroup = '全部'; livePage = 1;
+    liveGroup = '全部'; liveKeyword = ''; livePage = 1;
+    $('#liveKeywordInput').value = '';
     renderLiveCats(); renderLiveList();
   } catch (e) {
     $('#liveList').innerHTML = '<div class="empty">频道表加载失败：' + esc(e.message) + '</div>';
@@ -1216,6 +1221,8 @@ function renderLiveCats() {
 function renderLiveList() {
   let list = liveChannels;
   if (liveGroup !== '全部') list = list.filter((c) => c.group === liveGroup);
+  const kw = liveKeyword.trim().toLowerCase();
+  if (kw) list = list.filter((c) => (c.name || '').toLowerCase().includes(kw) || (c.group || '').toLowerCase().includes(kw));
   const pages = Math.max(1, Math.ceil(list.length / LIVE_PAGE_SIZE));
   if (livePage > pages) livePage = pages;
   const slice = list.slice((livePage - 1) * LIVE_PAGE_SIZE, livePage * LIVE_PAGE_SIZE);
@@ -1231,12 +1238,20 @@ function renderLiveList() {
     const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = c.name;
     const gp = document.createElement('span'); gp.className = 'gp'; gp.textContent = c.group;
     row.appendChild(idx); row.appendChild(nm); row.appendChild(gp);
-    row.addEventListener('click', () => playLive(c));
+    row.addEventListener('click', () => playLive(c, false));
     box.appendChild(row);
   });
-  if (!slice.length) box.innerHTML = '<div class="empty">该分组暂无频道</div>';
+  if (!slice.length) box.innerHTML = '<div class="empty">' + (kw ? '没有匹配的频道' : '该分组暂无频道') + '</div>';
 }
-function playLive(ch) {
+// 直播频道筛选：输入防抖，避免每敲一个字就重排列表（保住遥控器焦点）
+let liveFilterTimer = null;
+$('#liveKeywordInput').addEventListener('input', (e) => {
+  liveKeyword = e.target.value;
+  clearTimeout(liveFilterTimer);
+  liveFilterTimer = setTimeout(() => { livePage = 1; renderLiveList(); }, 200);
+});
+function playLive(ch, isAuto) {
+  if (!isAuto) liveAutoTried = 0; // 手动选台重置自动换台计数
   $('#audio').pause();
   stopLivePlayback();
   livePlaying = ch.url;
@@ -1248,16 +1263,34 @@ function playLive(ch) {
   const src = '/live/hls?url=' + encodeURIComponent(ch.url);
   if (window.Hls && Hls.isSupported()) {
     liveHls = new Hls({ manifestLoadingTimeOut: 30000, manifestLoadingMaxRetry: 2 });
-    liveHls.loadSource(src); liveHls.attachMedia(v);
     liveHls.on(Hls.Events.ERROR, (_, data) => {
-      if (data.fatal) toast('频道加载失败，换一个试试');
+      if (data.fatal) {
+        if (liveAutoTried < 3) { toast('频道加载失败，自动换台…'); liveAutoNext(); }
+        else toast('暂无法播放，请手动换一个');
+      }
     });
+    liveHls.loadSource(src); liveHls.attachMedia(v);
   } else {
     v.src = src;
   }
   v.play().catch(() => {});
   // 只切换高亮，不重建列表——否则刚按 Enter 选中的行会被销毁、焦点掉回 body
   document.querySelectorAll('.live-row').forEach((r) => r.classList.toggle('on', r._chUrl === ch.url));
+}
+// 播放失败自动换台：在当前筛选列表里顺延，最多自动换 3 次，避免全列表失败时无限跳
+let liveAutoTried = 0;
+function liveAutoNext() {
+  let list = liveChannels;
+  if (liveGroup !== '全部') list = list.filter((c) => c.group === liveGroup);
+  const kw = liveKeyword.trim().toLowerCase();
+  if (kw) list = list.filter((c) => (c.name || '').toLowerCase().includes(kw) || (c.group || '').toLowerCase().includes(kw));
+  const idx = list.findIndex((c) => c.url === livePlaying);
+  if (idx < 0 || idx >= list.length - 1) {
+    toast('暂无法播放该频道，请手动换一个');
+    return;
+  }
+  liveAutoTried++;
+  playLive(list[idx + 1], true);
 }
 $('#livePrev').addEventListener('click', () => { if (livePage > 1) { livePage--; renderLiveList(); } });
 $('#liveNext').addEventListener('click', () => { livePage++; renderLiveList(); });
