@@ -64,6 +64,15 @@ docker compose up -d
 
 ### 首次配置（只做一次）
 
+> **Dockge 用户**：下面所有 `docker compose ...` 命令，在 Dockge 里等价操作是——
+> **新建 Stack → 把 `docker-compose.cloud189.yml` 整段粘进 Compose 框 → Deploy**。
+> 扫码登录那步：容器起来后点容器的 **Terminal** 按钮，执行
+> `cloud189 --config /config/config.json qrlogin`，把打印出的链接用浏览器打开扫码。
+> 登录后回到 Stack 编辑页删掉 `command` 那行 → Save & Update 即恢复定时同步。
+> 卷路径 `./music`、`./data` 要和 maidong-lx 那个 Stack 指向**同一个宿主机目录**
+> （Dockge 各 stack 的相对路径基准不同，务必填绝对路径如 `/vol1/1000/docker/maidong-ktv/music`，
+> 否则两个容器看到的不是同一份数据）。
+
 1. 打开 `docker-compose.cloud189.yml`，把注释里的登录 command 临时启用（或直接按文件顶部说明操作）：
 
    ```bash
