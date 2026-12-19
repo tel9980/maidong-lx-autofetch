@@ -275,6 +275,7 @@ function songRow(s, i) {
     if (favs[k]) { delete favs[k]; e.target.classList.remove('on'); toast('已取消收藏'); }
     else { favs[k] = { songId: s.songId, title: s.title, singer: s.singer, pic: s.pic }; e.target.classList.add('on'); toast('已收藏'); }
     localStorage.setItem('md_favs', JSON.stringify(favs));
+    pushPrefs();
   });
   div.addEventListener('click', () => orderSong(s));
   return div;
@@ -521,6 +522,7 @@ async function playNext() {
     playCounts[k] = playCounts[k] || { songId: song.songId, title: t, singer: sg, pic: song.pic, n: 0 };
     playCounts[k].n++;
     localStorage.setItem('md_playcounts', JSON.stringify(playCounts));
+    pushPrefs();
     refreshQueue();
   } catch (_) {}
 }
@@ -559,11 +561,14 @@ async function refreshQueue() {
       });
       div.addEventListener('click', () => {
         if (i === 0) return;
-        (async () => { // 置顶播放：删到首位重排队列
-          try { await api(`/api/v1/queue/${i}`, { method: 'DELETE' }); } catch (_) {}
+        (async () => { // 置顶播放：队列内直接挪到首位
           try {
-            await api('/api/v1/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(s) });
+            await api('/api/v1/queue/move', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ from: i, to: 0 }),
+            });
           } catch (_) {}
+          refreshQueue();
         })();
       });
       q.appendChild(div);
@@ -667,7 +672,10 @@ $('#qrClose').addEventListener('click', closeModals);
   btn.className = 'glass-btn focusable'; btn.tabIndex = 0; btn.id = 'btnQr';
   btn.textContent = '▣ 扫码点歌';
   btn.addEventListener('click', () => {
-    $('#qrUrl').textContent = location.origin + '/m';
+    const url = location.origin + '/m' + (ACCESS_TOKEN ? '?token=' + encodeURIComponent(ACCESS_TOKEN) : '');
+    $('#qrUrl').textContent = url;
+    const box = $('#qrImg');
+    if (box && window.QRCodeGen) box.innerHTML = QRCodeGen.svg(url, { size: 220 });
     $('#mask').classList.add('show'); $('#qrModal').classList.add('show');
   });
   $('#bottombar').appendChild(btn);
@@ -851,10 +859,58 @@ function liveAutoNext() {
 $('#livePrev').addEventListener('click', () => { if (livePage > 1) { livePage--; renderLiveList(); } });
 $('#liveNext').addEventListener('click', () => { livePage++; renderLiveList(); });
 
+// ---------- 收藏/播放次数：服务端同步（多设备共享） ----------
+let prefsTimer = null;
+function pushPrefs() {
+  if (prefsTimer) clearTimeout(prefsTimer);
+  prefsTimer = setTimeout(() => {
+    prefsTimer = null;
+    api('/api/v1/prefs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ favs, playCounts }),
+    }).catch(() => {});
+  }, 400);
+}
+async function syncPrefs() {
+  try {
+    const remote = await api('/api/v1/prefs');
+    if (remote && typeof remote === 'object') {
+      if (remote.favs && typeof remote.favs === 'object') favs = { ...remote.favs, ...favs };
+      if (remote.playCounts && typeof remote.playCounts === 'object') {
+        const merged = { ...remote.playCounts };
+        for (const [k, v] of Object.entries(playCounts)) {
+          const r = merged[k];
+          merged[k] = r && (r.n || 0) >= (v.n || 0) ? r : v;
+        }
+        playCounts = merged;
+      }
+      try {
+        localStorage.setItem('md_favs', JSON.stringify(favs));
+        localStorage.setItem('md_playcounts', JSON.stringify(playCounts));
+      } catch (_) {}
+      pushPrefs();
+    }
+  } catch (_) { /* 服务端不可用时继续用本地 localStorage */ }
+}
+
+// ---------- 队列实时推送（SSE），断线自动退回 5 秒轮询 ----------
+function startQueueEvents() {
+  if (!window.EventSource) { setInterval(refreshQueue, 5000); return; }
+  let fallbackTimer = null;
+  const startFallback = () => { if (!fallbackTimer) fallbackTimer = setInterval(refreshQueue, 5000); };
+  try {
+    const es = new EventSource(withToken('/api/v1/events'));
+    es.addEventListener('queue', () => { refreshQueue(); });
+    es.onopen = () => { if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; } };
+    es.onerror = () => { startFallback(); };  // 浏览器会自动重连，期间用轮询兜底
+  } catch (_) { startFallback(); }
+}
+
 // ---------- 启动 ----------
 buildKb();
 refreshStatus();
 setInterval(refreshStatus, 15000);
 refreshQueue();
-setInterval(refreshQueue, 5000);
+startQueueEvents();
+syncPrefs();
 audio.volume = 0.8;

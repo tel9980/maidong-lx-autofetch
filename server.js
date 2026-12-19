@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const dgram = require('dgram');
 const os = require('os');
+const zlib = require('zlib');
 
 // 进程级兜底：单条流/单个请求的异常不允许把整个服务带崩（只记录，继续服务）
 process.on('uncaughtException', (e) => { console.error('[uncaughtException]', e); });
@@ -69,6 +70,7 @@ try {
 const BACKUP_ENABLED = process.env.BACKUP_ENABLED !== '0';
 const BACKUP_INTERVAL_MS = Math.max(3600_000, Number(process.env.BACKUP_INTERVAL_HOURS || 24) * 3600_000);
 const BACKUP_KEEP = Math.max(1, Number(process.env.BACKUP_KEEP || 3));
+const BACKUP_DEST = process.env.BACKUP_DEST || '';
 const backupState = { lastAt: 0, ok: null, error: null, lastDir: null };
 
 // ----- 直播分片短 TTL 缓存（同一频道多设备看同一分片不重复回源） -----
@@ -162,7 +164,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.4.2';
+const VERSION = '1.4.3';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -267,6 +269,89 @@ const cache = new LibraryCache(DATA_DIR, MUSIC_DIR, {
 
 const queue = new SongQueue(DATA_DIR);
 
+// ----- 收藏 / 播放次数（服务端持久化，多设备共享；替代只存在浏览器 localStorage） -----
+const PREFS_FILE = path.join(DATA_DIR, 'prefs.json');
+const prefs = { favs: {}, playCounts: {} };
+try {
+  const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+  if (raw && typeof raw === 'object') {
+    if (raw.favs && typeof raw.favs === 'object') prefs.favs = raw.favs;
+    if (raw.playCounts && typeof raw.playCounts === 'object') prefs.playCounts = raw.playCounts;
+  }
+} catch (_) { /* 没有就空 */ }
+let prefsTimer = null;
+let prefsDirty = false;
+function cleanPrefsMap(obj, max) {
+  const out = {};
+  let n = 0;
+  for (const k of Object.keys(obj)) {
+    if (n++ >= max) break;
+    const v = obj[k];
+    if (v === null || typeof v !== 'object') continue;
+    out[k] = v;
+  }
+  return out;
+}
+function savePrefsSoon() {
+  prefsDirty = true;
+  if (prefsTimer) return;
+  prefsTimer = setTimeout(() => {
+    prefsTimer = null;
+    flushPrefs().catch(() => {});
+  }, 500);
+  if (prefsTimer.unref) prefsTimer.unref();
+}
+async function flushPrefs() {
+  if (!prefsDirty) return;
+  prefsDirty = false;
+  try {
+    const tmp = PREFS_FILE + '.tmp';
+    await fs.promises.writeFile(tmp, JSON.stringify(prefs), 'utf8');
+    await fs.promises.rename(tmp, PREFS_FILE);
+  } catch (e) {
+    prefsDirty = true;
+    console.error('[prefs] 落盘失败:', e.message);
+  }
+}
+
+// ----- 队列变更推送（SSE）：电视端订阅后不用每 5 秒轮询 -----
+const sseClients = new Set();
+function sseBroadcast(event, data) {
+  if (!sseClients.size) return;
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try { client.write(payload); } catch (_) { sseClients.delete(client); }
+  }
+}
+function queueChanged() {
+  sseBroadcast('queue', { items: queue.list(), current: queue.current() });
+}
+
+// ----- 酷我查询结果 TTL 缓存（搜索/榜单/歌词；同一关键词多设备重复点歌不再打上游） -----
+const KW_CACHE_TTL_MS = Math.max(0, Number(process.env.KW_CACHE_TTL_MS ?? 60000));
+const kwCache = new Map();
+const kwInflight = new Map();
+async function kwCached(key, ttlMs, fn) {
+  const ttl = Math.max(0, Number(ttlMs) || 0);
+  if (KW_CACHE_TTL_MS <= 0 || ttl <= 0) return fn();
+  const hit = kwCache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.value;
+  const inflight = kwInflight.get(key);
+  if (inflight) return inflight;
+  const job = (async () => {
+    try {
+      const value = await fn();
+      kwCache.set(key, { at: Date.now(), value });
+      if (kwCache.size > 500) kwCache.delete(kwCache.keys().next().value);
+      return value;
+    } finally {
+      kwInflight.delete(key);
+    }
+  })();
+  kwInflight.set(key, job);
+  return job;
+}
+
 // muse.db 全库批量下载（最常唱优先；MV 落盘目录可用 BULK_DIR 指定，如挂载的 /mv）
 const BULK_DIR = process.env.BULK_DIR || path.join(MUSIC_DIR, 'ts');
 const bulk = new BulkDownloader(DATA_DIR, BULK_DIR);
@@ -326,31 +411,55 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+// JSON 响应：客户端支持 gzip 且体积 > 1KB 时压缩（曲库/榜单这类大 JSON 能省 80% 带宽）。
+const GZIP_MIN_BYTES = 1024;
+function acceptsGzip(req) {
+  return !!(req && req.headers && /\bgzip\b/.test(String(req.headers['accept-encoding'] || '')));
+}
 function sendJson(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const req = res.req;
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
     'Access-Control-Allow-Origin': '*',
-  });
+    Vary: 'Accept-Encoding',
+  };
+  if (body.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    const gz = zlib.gzipSync(body);
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(code, headers);
+    return res.end(gz);
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(code, headers);
   res.end(body);
 }
 
 /** 带 ETag/304 的 JSON 响应（轮询接口用：内容没变回 304，不带 body）。 */
 function sendJsonCached(req, res, obj) {
-  const body = JSON.stringify(obj);
-  const etag = etagFor(body);
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const etag = etagFor(body.toString('utf8'));
   if (req && req.headers && req.headers['if-none-match'] === etag) {
     res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
     return res.end();
   }
-  res.writeHead(200, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
     ETag: etag,
     'Cache-Control': 'no-cache',
     'Access-Control-Allow-Origin': '*',
-  });
+    Vary: 'Accept-Encoding',
+  };
+  if (body.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    const gz = zlib.gzipSync(body);
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(200, headers);
+    return res.end(gz);
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
   res.end(body);
 }
 
@@ -401,6 +510,21 @@ async function statSize(p) {
   }
 }
 
+const COMPRESSIBLE_EXT = new Set(['.html', '.js', '.css', '.json', '.svg', '.txt', '.map']);
+
+/** 静态缓冲响应：>1KB 且客户端支持 gzip 时压缩后发出。 */
+function sendStaticBuffer(req, res, buf, ext, common) {
+  const headers = { ...common, 'Content-Type': MIME[ext] || 'application/octet-stream' };
+  let body = buf;
+  if (buf.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    body = zlib.gzipSync(buf);
+    headers['Content-Encoding'] = 'gzip';
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(body);
+}
+
 function serveFile(req, res, filePath, headers = {}) {
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) {
@@ -415,11 +539,29 @@ function serveFile(req, res, filePath, headers = {}) {
       'Accept-Ranges': 'bytes',
       ETag: etag,
       'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=3600',
+      Vary: 'Accept-Encoding',
       ...headers,
     };
     if (req && req.headers && req.headers['if-none-match'] === etag) {
       res.writeHead(304, common);
       res.end();
+      return;
+    }
+    // HTML 在服务端把 __V__ 换成当前版本号：页面引用的 JS/CSS 带 ?v= 后缀 → 升级后不吃旧缓存
+    if (isHtml) {
+      fs.readFile(filePath, 'utf8', (rErr, html) => {
+        if (rErr) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not Found'); return; }
+        const body = Buffer.from(html.replace(/__V__/g, VERSION), 'utf8');
+        sendStaticBuffer(req, res, body, ext, common);
+      });
+      return;
+    }
+    // 文本类静态资源支持 gzip（JS/CSS 压缩率很高，电视端加载更快）
+    if (COMPRESSIBLE_EXT.has(ext) && acceptsGzip(req) && stat.size <= 4 * 1024 * 1024) {
+      fs.readFile(filePath, (rErr, buf) => {
+        if (rErr) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not Found'); return; }
+        sendStaticBuffer(req, res, buf, ext, common);
+      });
       return;
     }
     res.writeHead(200, {
@@ -587,7 +729,7 @@ async function handleApi(req, res, url) {
     const page = Number(q.get('page') || 1);
     const limit = Math.min(Number(q.get('limit') || 30), 50);
     try {
-      const songs = await kw.search(keyword, page, limit);
+      const songs = await kwCached('search|' + keyword + '|' + page + '|' + limit, 60_000, () => kw.search(keyword, page, limit));
       return sendJson(res, 200, { keyword, page, limit, songs: songs.map((s) => ({ ...s, cached: cache.has(s.songId) })) });
     } catch (e) {
       return sendJson(res, 502, { error: e.message });
@@ -614,7 +756,8 @@ async function handleApi(req, res, url) {
     const board = kw.BOARDS.find((b) => b.id === id);
     if (!board) return sendJson(res, 400, { error: '未知榜单 id' });
     try {
-      const songs = await kw.boardSongs(board.bangId, Number(q.get('page') || 1), Math.min(Number(q.get('limit') || 100), 100));
+      const songs = await kwCached('board|' + board.bangId + '|' + q.get('page') + '|' + q.get('limit'), 300_000,
+        () => kw.boardSongs(board.bangId, Number(q.get('page') || 1), Math.min(Number(q.get('limit') || 100), 100)));
       return sendJson(res, 200, { board: board.name, songs: songs.map((s) => ({ ...s, cached: cache.has(s.songId) })) });
     } catch (e) {
       return sendJson(res, 502, { error: e.message });
@@ -624,7 +767,7 @@ async function handleApi(req, res, url) {
     const songId = q.get('songId') || '';
     if (!songId) return sendJson(res, 400, { error: '缺少 songId' });
     try {
-      return sendJson(res, 200, { songId, lyric: await kw.lyric(songId) });
+      return sendJson(res, 200, { songId, lyric: await kwCached('lyric|' + songId, 6 * 3600_000, () => kw.lyric(songId)) });
     } catch (e) {
       return sendJson(res, 404, { error: e.message });
     }
@@ -746,6 +889,7 @@ async function handleApi(req, res, url) {
     if (!song.musicInfo) song.musicInfo = kw.musicInfo(song.songId, song.title || '', song.singer || '');
     const item = queue.add(song);
     if (!item) return sendJson(res, 200, { ok: false, error: '歌曲已在队列中' });
+    queueChanged();
     return sendJson(res, 200, { ok: true, item, items: queue.list() });
   }
   // 按曲库条目（muse.db 榜单/曲库）点唱：自动按「歌名 歌手」搜酷我并加入队列
@@ -778,6 +922,7 @@ async function handleApi(req, res, url) {
       } catch (_) { /* 歌词匹配失败不影响视频播放 */ }
       const item = queue.add(base);
       if (!item) return sendJson(res, 200, { ok: false, error: '歌曲已在队列中' });
+      queueChanged();
       return sendJson(res, 200, { ok: true, item, items: queue.list() });
     }
     try {
@@ -790,6 +935,7 @@ async function handleApi(req, res, url) {
       if (!pick.musicInfo) pick.musicInfo = kw.musicInfo(pick.songId, pick.title, pick.singer);
       const item = queue.add(pick);
       if (!item) return sendJson(res, 200, { ok: false, error: '歌曲已在队列中' });
+      queueChanged();
       return sendJson(res, 200, { ok: true, item, items: queue.list() });
     } catch (e) {
       return sendJson(res, 502, { error: e.message });
@@ -797,15 +943,67 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/v1/queue/played' && req.method === 'POST') {
     const item = queue.played(Number(q.get('index') || 0));
+    if (item) queueChanged();
     return sendJson(res, 200, { ok: !!item, items: queue.list() });
   }
   const queueRemove = p.match(/^\/api\/v1\/queue\/(\d+)$/);
   if (queueRemove && req.method === 'DELETE') {
     const item = queue.remove(queueRemove[1]);
+    if (item) queueChanged();
     return sendJson(res, item ? 200 : 404, { ok: !!item, items: queue.list() });
   }
   if (p === '/api/v1/queue/clear' && req.method === 'POST') {
-    return sendJson(res, 200, { ok: true, removed: queue.clear() });
+    const removed = queue.clear();
+    queueChanged();
+    return sendJson(res, 200, { ok: true, removed });
+  }
+  // 队列内调序（置顶=move 到 0）：电视端「置顶播放」不再删了重加
+  if (p === '/api/v1/queue/move' && req.method === 'POST') {
+    const body = await readBody(req);
+    let data;
+    try { data = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+    const item = queue.move(Number(data.from), Number(data.to));
+    if (!item) return sendJson(res, 400, { error: '索引越界或参数无效' });
+    queueChanged();
+    return sendJson(res, 200, { ok: true, item, items: queue.list() });
+  }
+
+  // ----- 收藏 / 播放次数（服务端持久化，多设备共享） -----
+  if (p === '/api/v1/prefs' && req.method === 'GET') {
+    return sendJson(res, 200, prefs);
+  }
+  if (p === '/api/v1/prefs' && req.method === 'POST') {
+    const body = await readBody(req);
+    let data;
+    try { data = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+    if (data && typeof data === 'object') {
+      if (data.favs && typeof data.favs === 'object') prefs.favs = cleanPrefsMap(data.favs, 2000);
+      if (data.playCounts && typeof data.playCounts === 'object') prefs.playCounts = cleanPrefsMap(data.playCounts, 5000);
+      savePrefsSoon();
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // ----- 队列实时推送（SSE）：电视端用 EventSource 订阅，比 5 秒轮询更及时也更省 -----
+  if (p === '/api/v1/events' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.write('retry: 3000\n\n');
+    const send = (ev, payload) => {
+      try { res.write(`event: ${ev}\ndata: ${JSON.stringify(payload)}\n\n`); } catch (_) { /* ignore */ }
+    };
+    send('queue', { items: queue.list(), current: queue.current() });
+    sseClients.add(res);
+    const hb = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch (_) { /* ignore */ }
+    }, 25_000);
+    if (hb.unref) hb.unref();
+    req.on('close', () => { clearInterval(hb); sseClients.delete(res); });
+    return null;
   }
 
   return null; // 未匹配
@@ -826,6 +1024,22 @@ function handleStream(req, res, url) {
       return false;
     };
     if (serve()) return;
+
+    // 2.5) 客户端带 Range 但歌曲还没缓存：先把下载排上，等落盘后用本地文件 206 响应。
+    //      边播边存的上游代理无法随机访问，直接回 200 会让播放器拖动失败。
+    if (req.headers.range) {
+      cache.autoCache(song);
+      const waitMs = Math.max(1000, Number(process.env.RANGE_WAIT_MS || 60_000));
+      const waited = await cache.waitUntilCached(song.songId, waitMs);
+      if (waited === 'cached' && serve()) return;
+      res.writeHead(503, {
+        'Retry-After': '5',
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(JSON.stringify({ error: '歌曲正在缓存，暂不支持拖动进度，请稍后重试' }));
+      return;
+    }
 
     // 2) 该曲已在下载中 → 等它落盘后直接从缓存服务（避免并发重复下载）
     const state = await cache.waitUntilCached(song.songId, 120_000);
@@ -1446,6 +1660,20 @@ async function backupData() {
       const old = dirs.shift();
       await fs.promises.rm(path.join(backupRoot, old), { recursive: true, force: true });
     }
+    // 第二落点：BACKUP_DEST 指向另一块盘/同步目录时，同一份备份再写一遍（本机盘坏了还有一份）
+    if (BACKUP_DEST) {
+      const destRoot = path.join(BACKUP_DEST, stamp);
+      await fs.promises.mkdir(destRoot, { recursive: true });
+      for (const f of await fs.promises.readdir(dir)) {
+        await fs.promises.copyFile(path.join(dir, f), path.join(destRoot, f));
+      }
+      const destDirs = (await fs.promises.readdir(BACKUP_DEST, { withFileTypes: true }))
+        .filter((d) => d.isDirectory()).map((d) => d.name).sort();
+      while (destDirs.length > BACKUP_KEEP) {
+        const old = destDirs.shift();
+        await fs.promises.rm(path.join(BACKUP_DEST, old), { recursive: true, force: true });
+      }
+    }
     backupState.lastAt = Date.now();
     backupState.ok = true;
     backupState.error = null;
@@ -1524,6 +1752,9 @@ async function shutdown(signal) {
   shuttingDown = true;
   console.log(`[shutdown] 收到 ${signal}，开始优雅退出...`);
   try { udp.close(); } catch (_) {}
+  // 关掉 SSE 长连接，否则 server.close 会一直等到超时
+  for (const client of sseClients) { try { client.end(); } catch (_) { /* ignore */ } }
+  sseClients.clear();
   try { if (bulk.state.running) bulk.stop(); } catch (_) {}
   const force = setTimeout(() => {
     console.warn('[shutdown] 等待超时，强制退出');
@@ -1532,6 +1763,8 @@ async function shutdown(signal) {
   if (force.unref) force.unref();
   server.close(async () => {
     try { await cleanupStaleParts(PART_DIRS, 0); } catch (_) {}
+    try { await queue.flush(); } catch (_) {}
+    try { await flushPrefs(); } catch (_) {}
     try { await cache.close(); } catch (_) {}
     try { museRank.close(); } catch (_) {}
     try { await persistMetrics(); } catch (_) {}

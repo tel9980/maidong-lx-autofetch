@@ -16,6 +16,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -31,6 +32,8 @@ MANIFEST_DIR = os.environ.get("SYNC_MANIFEST_DIR", str(Path(STATUS_FILE).parent)
 WEBHOOK = os.environ.get("SYNC_WEBHOOK_URL", "")
 # 单个 cloud189 子进程的超时（秒），防止 CLI 卡死导致整次同步不结束、flock 不释放
 CMD_TIMEOUT = int(os.environ.get("SYNC_CMD_TIMEOUT", "1800") or "1800")
+# 云盘目录列表（ls -R）结果缓存秒数：0=每次实时拉取；>0 时 TTL 内复用，省掉一次全量 ls
+LIST_TTL = int(os.environ.get("SYNC_LIST_TTL", "0") or "0")
 
 
 def base_cmd():
@@ -48,8 +51,20 @@ def run(cmd, **kw):
         raise RuntimeError(f"命令超时（{kw['timeout']}s）: {' '.join(map(str, cmd[:3]))}") from None
 
 
+def _list_cache_path(cloud_dir):
+    safe = str(cloud_dir).strip("/").replace("/", "_") or "root"
+    return Path(MANIFEST_DIR) / f"cloud-list-{safe}.json"
+
+
 def cloud_list(cloud_dir):
     """返回 [{rel, path, size}]，rel 相对 cloud_dir。"""
+    cache_path = _list_cache_path(cloud_dir)
+    if LIST_TTL > 0:
+        try:
+            if time.time() - cache_path.stat().st_mtime < LIST_TTL:
+                return json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
     r = run(base_cmd() + ["-j", "ls", "-R", cloud_dir])
     if r.returncode != 0:
         raise RuntimeError(f"ls 失败: {r.stderr.strip() or r.stdout.strip()}")
@@ -62,6 +77,14 @@ def cloud_list(cloud_dir):
         if not rel:
             continue
         out.append({"rel": rel, "path": e["path"], "size": int(e.get("size") or 0)})
+    if LIST_TTL > 0:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except Exception as e:  # noqa: BLE001
+            print(f"! 写列表缓存失败: {e}", file=sys.stderr)
     return out
 
 
@@ -177,6 +200,20 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
         todo.append((rel, e, target))
 
     if todo:
+        # 磁盘预检：算好本次要下的总大小，剩余空间不够就直接终止，避免下载一半把盘写满
+        min_free_mb = int(os.environ.get("SYNC_MIN_FREE_MB", "512") or "512")
+        try:
+            needed = sum(int(e.get("size") or 0) for _, e, _ in todo)
+            free = shutil.disk_usage(local_root).free
+            if free < needed + min_free_mb * 1024 * 1024:
+                msg = (f"磁盘空间不足：需要下载 {needed // 1024 // 1024}MB，"
+                       f"剩余 {free // 1024 // 1024}MB，要求保留 {min_free_mb}MB")
+                print(f"❌ {msg}", file=sys.stderr)
+                result["failed"] = len(todo)
+                result["error"] = msg
+                return result
+        except OSError as e:
+            print(f"! 磁盘空间检查失败（忽略）: {e}", file=sys.stderr)
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
             futures = [
                 (rel, e, target, pool.submit(download, e["path"], target, e["size"], dry_run, retries))

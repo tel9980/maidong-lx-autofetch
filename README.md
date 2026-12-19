@@ -120,11 +120,38 @@ docker login ghcr.io -u <你的GitHub用户名>   # 私有仓库需要先登录�
 docker compose up -d
 ```
 
+或者直接跑一键脚本（自动生成 `.env`、随机密钥、建目录、启动）：
+
+```bash
+./setup.sh
+```
+
+> `./setup.sh --no-start` 只准备 `.env` 和目录，不启动容器。
+
 镜像里已包含上游完整源码（`server.js` + `src/` + `web/`）+ 本仓库补丁（音源自拉、直播、K 歌/直播优化），
 上游版本锁定在固定 commit（`3c7b4c853`），可复现。构建方式见 `Dockerfile`（多阶段：clone 上游 → 补丁覆盖）。
 
 > 想本地自行构建也可以：`docker compose build`（把 compose 里的 `image:` 换成 `build: .`），
 > 需要本机有 git + ffmpeg（Dockerfile 会自动装）。
+
+## 本版优化（v1.4.3）
+
+- **队列实时推送**：新增 `GET /api/v1/events`（SSE），电视端点歌列表从 5 秒轮询改为订阅推送，
+  手机点歌后电视端几乎立刻出现；断线时自动退回 5 秒轮询。队列落盘改为 debounce + 异步原子写，
+  并新增 `POST /api/v1/queue/move`（`{from, to}`）支持队列内调序，电视端「置顶」不再删了重加。
+- **收藏 / 播放次数上云**：新增 `GET/POST /api/v1/prefs`，收藏与播放次数存到 `data/prefs.json`，
+  多台设备共享，清浏览器数据也不丢（本地 localStorage 仍作为离线兜底）。
+- **未缓存歌曲支持拖动**：带 `Range` 的请求若歌曲还没缓存，会先排下载、等落盘后返回 206；
+  等不到则 503 + `Retry-After`（`RANGE_WAIT_MS` 控制等待上限，默认 60 秒）。
+- **省流量 / 省上游**：JSON 与文本静态资源 gzip；酷我搜索/榜单/歌词结果加 TTL 缓存
+  （`KW_CACHE_TTL_MS`，默认 60 秒，同一关键词多设备不再重复打上游）；静态资源带版本号
+  `?v=1.4.3`，升级后电视端不会吃旧 JS/CSS 缓存。
+- **备份双落点**：设 `BACKUP_DEST`（如 `/backup`）后每次备份同时写两份，本机盘坏了还有一份。
+- **云盘同步更稳**：下载前先按待下总大小做磁盘预检（`SYNC_MIN_FREE_MB`），不够直接终止并通知；
+  `SYNC_LIST_TTL` 可复用 `ls -R` 列表结果（默认 0 关闭）。
+- **电视端扫码点歌**：弹窗里显示真二维码（内置零依赖 QR 生成器 `qr.js`），手机扫码直接进 `/m`。
+- **一键部署**：新增 `.env.example` + `setup.sh`；compose 里的端口/目录/并发都可用 `.env` 覆盖。
+- **健康检查**：Docker healthcheck 改打 `/api/v1/health/ready`（未就绪时不再误判为健康）。
 
 ## 本版优化（v1.3.0）
 
@@ -211,6 +238,10 @@ docker compose up -d
 | `BACKUP_ENABLED` | `0` 关闭数据自动备份 | 开 |
 | `BACKUP_INTERVAL_HOURS` | 自动备份间隔（小时，最小 1） | `24` |
 | `BACKUP_KEEP` | 保留最近几份备份 | `3` |
+| `BACKUP_DEST` | 备份第二落点（另一块盘/同步目录的路径），留空只用 `data/backup` | 空 |
+| `KW_CACHE_TTL_MS` | 酷我搜索/榜单/歌词结果缓存毫秒数，`0` 关闭 | `60000` |
+| `RANGE_WAIT_MS` | 未缓存歌曲带 Range 时等待落盘的上限（毫秒） | `60000` |
+| `QUEUE_SAVE_DEBOUNCE_MS` | 队列落盘 debounce 毫秒数 | `300` |
 | `LIVE_SEG_TTL_MS` | 直播分片缓存 TTL（毫秒，`0` 关闭） | `5000` |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
@@ -227,6 +258,8 @@ docker compose up -d
 | `SYNC_RETRIES` | 单文件失败重试次数 | `3` |
 | `SYNC_WEBHOOK_URL` | 企业微信/钉钉/飞书机器人 webhook，同步结果通知 | 空（不通知） |
 | `SYNC_WEBHOOK_ON_SUCCESS` | `0`=只在失败时通知 | `1`（成功也发） |
+| `SYNC_MIN_FREE_MB` | 下载前要求保留的最小磁盘余量（MB），不够直接终止 | `512` |
+| `SYNC_LIST_TTL` | `ls -R` 列表结果缓存秒数，`0` 关闭 | `0` |
 | `DRY_RUN` | `1`=只列不下载 | `0` |
 
 ## 天翼云盘（10T 当片源仓库用）

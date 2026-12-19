@@ -1,6 +1,6 @@
 services:
   maidong-lx:
-    image: ghcr.io/tel9980/maidong-lx-autofetch:latest
+    image: ghcr.io/tel9980/maidong-lx-autofetch:${IMAGE_TAG:-latest}
     # 本地自行构建可改成：build: .
     container_name: maidong-lx
     restart: unless-stopped
@@ -14,31 +14,38 @@ services:
         max-size: "10m"
         max-file: "3"
     environment:
-      PORT: "8080"
-      DISCOVERY_PORT: "18888"
+      PORT: "${PORT:-8080}"
+      DISCOVERY_PORT: "${DISCOVERY_PORT:-18888}"
       MUSIC_DIR: /music
       DATA_DIR: /data
       # 固定签名密钥：局域网设备用 /live/hls 反代时必须设置（可用 openssl rand -hex 16 生成）
-      LIVE_PROXY_SECRET: "change-me-to-a-random-hex"
+      LIVE_PROXY_SECRET: "${LIVE_PROXY_SECRET:-change-me-to-a-random-hex}"
       LX_REFRESH_HOURS: "6"
       LIVE_REFRESH_HOURS: "24"
       # 全局下载并发上限（server 代理缓存 / cache 自动缓存 / bulk 批量下载共用）
-      DOWNLOAD_BUDGET: "8"
+      DOWNLOAD_BUDGET: "${DOWNLOAD_BUDGET:-8}"
       # 落盘前要求的最小磁盘余量（MB）
-      MIN_FREE_DISK_MB: "512"
+      MIN_FREE_DISK_MB: "${MIN_FREE_DISK_MB:-512}"
       # 给点播预留的下载名额（批量下载最多占 DOWNLOAD_BUDGET - DOWNLOAD_RESERVED）
-      DOWNLOAD_RESERVED: "2"
+      DOWNLOAD_RESERVED: "${DOWNLOAD_RESERVED:-2}"
       # 磁盘余量低于该值（MB）时告警（需配 ALERT_WEBHOOK 才会推送）
-      DISK_WARN_MB: "2048"
+      DISK_WARN_MB: "${DISK_WARN_MB:-2048}"
       # 数据自动备份（默认开，每 24 小时一份、保留 3 份）
-      BACKUP_ENABLED: "1"
-      BACKUP_KEEP: "3"
+      BACKUP_ENABLED: "${BACKUP_ENABLED:-1}"
+      BACKUP_KEEP: "${BACKUP_KEEP:-3}"
+      # 备份第二落点（填 /backup 即把 ./backup 挂载目录当第二份备份；留空只用 data/backup）
+      BACKUP_DEST: "${BACKUP_DEST:-}"
+      # 酷我搜索/榜单/歌词结果缓存（毫秒，0 关闭）
+      KW_CACHE_TTL_MS: "${KW_CACHE_TTL_MS:-60000}"
       # 直播分片短 TTL 缓存（毫秒，0 关闭）
       LIVE_SEG_TTL_MS: "5000"
+      # 可选访问令牌（留空 = 不鉴权，局域网可用）
+      ACCESS_TOKEN: "${ACCESS_TOKEN:-}"
       # 可选：让容器以非 root 身份运行（默认 root，兼容 NAS 上 root 属主的挂载卷）
-      # PUID: "1000"
-      # PGID: "1000"
+      PUID: "${PUID:-0}"
+      PGID: "${PGID:-0}"
     volumes:
-      - ./music:/music
-      - ./data:/data
-      - ./mv:/mv        # 可选：muse.db 批量下载的 MV
+      - ${MUSIC_DIR:-./music}:/music
+      - ${DATA_DIR:-./data}:/data
+      - ${MV_DIR:-./mv}:/mv        # 可选：muse.db 批量下载的 MV
+      - ${BACKUP_DIR:-./backup}:/backup   # 可选：BACKUP_DEST=/backup 时作为备份第二落点

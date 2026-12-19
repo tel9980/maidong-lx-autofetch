@@ -33,9 +33,11 @@ COPY src/dl-budget.js ./src/dl-budget.js
 COPY src/cache.js ./src/cache.js
 COPY src/bulk.js ./src/bulk.js
 COPY src/muse-rank.js ./src/muse-rank.js
+COPY src/queue.js ./src/queue.js
 COPY web-tv/index.html ./web/tv/index.html
 COPY web-tv/assets/app.css ./web/tv/assets/app.css
 COPY web-tv/assets/app.js ./web/tv/assets/app.js
+COPY web-tv/assets/qr.js ./web/tv/assets/qr.js
 
 RUN apk add --no-cache ffmpeg su-exec \
  && mkdir -p /music /data /mv
@@ -55,6 +57,6 @@ EXPOSE 18888/udp
 VOLUME /music /data
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "require('http').get('http://127.0.0.1:'+process.env.PORT+'/api/v1/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
+  CMD node -e "require('http').get('http://127.0.0.1:'+process.env.PORT+'/api/v1/health/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
