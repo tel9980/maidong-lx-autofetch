@@ -46,7 +46,6 @@ jobs:
       - name: Compose 配置校验
         run: |
           docker compose -f docker-compose.yml config -q
-          docker compose -f docker-compose.cloud189.yml config -q
 
       - name: Read version from server.js
         id: ver

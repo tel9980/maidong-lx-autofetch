@@ -1,3 +1,20 @@
+# 麦动 KTV —— 一份 compose 起两个容器：
+#   maidong-lx      主服务（点歌/直播/曲库，电视和手机访问它）
+#   cloud189-sync   天翼云盘搬运工（可选，每天把云盘的歌拉进 ./music、./data）
+#
+# 两个服务共用同一对宿主目录（MUSIC_DIR / DATA_DIR），所以不会出现「搬过来了但主服务读不到」。
+# 不需要云盘同步的话，把 cloud189-sync 整段删掉（或注释掉）即可。
+#
+# 首次部署（Dockge）：新建 Stack → 把本文件整段粘进去 → Deploy。
+# 首次云盘登录（只需一次）：
+#   docker exec -it cloud189-sync cloud189 --config /config/config.json qrlogin
+#   打开打印出的链接扫码，确认 /config/config.json 已生成即可（不用改 compose、不用重建容器）。
+# 日常：
+#   docker exec cloud189-sync python3 /app/sync.py     立即同步一次
+#   docker exec cloud189-sync tail -f /var/log/sync.log
+#
+# 端口、目录、并发等都可以在 .env 里覆盖（见 .env.example / setup.sh）。
+
 services:
   maidong-lx:
     image: ghcr.io/tel9980/maidong-lx-autofetch:${IMAGE_TAG:-latest}
@@ -49,3 +66,36 @@ services:
       - ${DATA_DIR:-./data}:/data
       - ${MV_DIR:-./mv}:/mv        # 可选：muse.db 批量下载的 MV
       - ${BACKUP_DIR:-./backup}:/backup   # 可选：BACKUP_DEST=/backup 时作为备份第二落点
+
+  cloud189-sync:
+    image: ghcr.io/tel9980/maidong-lx-autofetch-cloud189-sync:${SYNC_IMAGE_TAG:-latest}
+    # 本地自行构建可改成：build: ./cloud189-sync
+    container_name: cloud189-sync
+    restart: unless-stopped
+    # 资源上限：防同步大文件时把 NAS 拖垮（按需调整）
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      TZ: Asia/Shanghai
+      CRON: "${SYNC_CRON:-0 3 * * *}"          # 每天 03:00（北京时间）
+      CLOUD_SONGS_DIR: "${CLOUD_SONGS_DIR:-/K歌歌曲}"   # 云盘里歌曲目录
+      CLOUD_DATA_DIR: "${CLOUD_DATA_DIR:-/ktv-data}"    # 云盘里音源/索引目录
+      OVERWRITE: "${OVERWRITE:-0}"              # 0=只补缺失文件（保护本地加工数据）；1=大小不一致就重下
+      PRUNE: "${PRUNE:-0}"                      # 1=清理云盘已删除、本地残留的文件（默认关，避免误删）
+      SYNC_JOBS: "${SYNC_JOBS:-4}"              # 并发下载文件数
+      SYNC_RETRIES: "${SYNC_RETRIES:-3}"        # 单文件下载重试次数
+      SYNC_CMD_TIMEOUT: "${SYNC_CMD_TIMEOUT:-1800}"   # 单个 cloud189 子进程超时（秒），防 CLI 卡死占着锁
+      SYNC_MIN_FREE_MB: "${SYNC_MIN_FREE_MB:-512}"    # 下载前要求保留的最小磁盘余量（MB）
+      SYNC_LIST_TTL: "${SYNC_LIST_TTL:-0}"      # ls -R 列表结果缓存秒数，0 关闭
+      SYNC_WEBHOOK_URL: "${SYNC_WEBHOOK_URL:-}"        # 企业微信/钉钉/飞书机器人 webhook
+      SYNC_WEBHOOK_ON_SUCCESS: "${SYNC_WEBHOOK_ON_SUCCESS:-1}"
+      CLOUD189_FAMILY: "${CLOUD189_FAMILY:-}"   # 用家庭云时填家庭 ID
+    volumes:
+      - ${CLOUD189_CONFIG_DIR:-./cloud189-config}:/config   # 登录凭证（生成后别外传、别提交 git）
+      - ${MUSIC_DIR:-./music}:/music              # 与 maidong-lx 同一个歌曲卷
+      - ${DATA_DIR:-./data}:/data                 # 与 maidong-lx 同一个数据卷

@@ -40,14 +40,14 @@ hostname -I
    ```yaml
    LIVE_PROXY_SECRET: "change-me-to-a-random-hex"   ← 改成 LIVE_PROXY_SECRET: "a1b2c3d4e5f6"
    ```
-4. **很重要**：把最下面 `volumes` 三行开头的 `./` 改成绝对路径。例子（路径按你自己实际的改，不知道就先在主机上建好 `maidong/music`、`maidong/data`、`maidong/mv` 三个文件夹）：
+4. **建议**：把最下面 `volumes` 三行开头的 `./` 改成绝对路径（不写也行，相对路径默认以 Stack 目录为基准；两个服务都在同一份 compose 里，天然指向同一对目录）。例子（路径按你自己实际的改，不知道就先在主机上建好 `maidong/music`、`maidong/data`、`maidong/mv` 三个文件夹）：
    ```yaml
    volumes:
      - /vol1/1000/docker/maidong/music:/music
      - /vol1/1000/docker/maidong/data:/data
      - /vol1/1000/docker/maidong/mv:/mv
    ```
-   > 为什么要写全路径：Dockge 每个 Stack 的相对路径基准不一样，写 `./music` 会导致云盘搬运工和主服务**看不到同一份歌**。
+   > 写全路径的好处：以后换 Stack 目录、或者临时单跑某一个容器，都不会把数据指错地方。
 5. 点 **Deploy**，等容器变成绿色（跑起来了）。
 6. 验证：浏览器打开 `http://主机IP:8080/api/v1/health`，看到 `"ready":true` 就成功了。
 
@@ -80,11 +80,16 @@ hostname -I
 
 不接云盘也能用（点歌时服务会自己上网找歌），接上后歌更多、播得更快，还能把 10T 用起来。
 
-1. Dockge 里 **+ New Stack**，名字填 `cloud189`，把 `docker-compose.cloud189.yml` 的内容整段粘进去。
-2. 按文件顶部注释的指引，**先扫码登录一次**：临时启用 `command` 那行 → Deploy → 点容器 Terminal 执行 `cloud189 --config /config/config.json qrlogin` → 用浏览器打开打印出的链接扫码 → 确认生成了 `/config/config.json`。
-3. 登录后把 `command` 那行**删掉**，点 Save & Update 恢复每天自动同步。
-4. **关键**：这个 Stack 的 `volumes` 里 `./music`、`./data` 必须和**第 1 步主服务填的是同一对绝对路径**，否则搬运工搬过来的歌主服务读不到。
-5. 云盘里建两个文件夹：歌曲放 `/K歌歌曲`，音源放 `/ktv-data`。
+**不用另外建 Stack**：`docker-compose.yml` 里已经带了一个 `cloud189-sync` 服务，和主服务共用同一份
+`MUSIC_DIR` / `DATA_DIR`，所以不会出现「搬过来了但主服务读不到」。
+
+1. 第 1 步 Deploy 完之后，`cloud189-sync` 容器已经一起起来了（不需要额外操作）。
+2. **扫码登录一次**：点 `cloud189-sync` 容器的 **Terminal**，执行
+   `cloud189 --config /config/config.json qrlogin`，用浏览器打开打印出的链接扫码，
+   确认生成了 `/config/config.json` 即可（不用改 compose、不用重建容器）。
+3. 云盘里建两个文件夹：歌曲放 `/K歌歌曲`，音源放 `/ktv-data`（可用 `.env` 里的
+   `CLOUD_SONGS_DIR` / `CLOUD_DATA_DIR` 改）。
+4. 不接云盘：把 `docker-compose.yml` 里 `cloud189-sync` 整段删掉即可。
 
 想手动立刻搬一次：点容器 Terminal 执行 `python3 /app/sync.py`。之后每天凌晨 3 点会自动搬。
 
@@ -100,7 +105,7 @@ hostname -I
 | 网页打不开 | IP 写错 / 容器没起来 / 端口不对 | 重查 `hostname -I`；看容器是不是绿色；确认地址里有 `:8080` |
 | 手机连不上但电视能连 | 手机用了流量 | 手机连同一个 WiFi |
 | 电视搜不到歌 | 还没导入 muse.db | 按上面「电视上怎么看到新歌」导入一次 |
-| 云盘的歌没出现 | 两个 Stack 的路径不一致 | 检查第 1 步和第 3 步的 `volumes` 绝对路径是不是同一份 |
+| 云盘的歌没出现 | 还没扫码登录 / 还没同步 / 云盘目录放错 | 先看 `docker logs cloud189-sync`，手动跑一次 `docker exec cloud189-sync python3 /app/sync.py`；确认歌曲在云盘 `/K歌歌曲` |
 | 直播个别台播不出 | 第三方源不稳定 | 正常的，换一个台即可 |
 
 ---
@@ -277,31 +282,19 @@ docker compose up -d
 
 ### 首次配置（只做一次）
 
-> **Dockge 用户**：下面所有 `docker compose ...` 命令，在 Dockge 里等价操作是——
-> **新建 Stack → 把 `docker-compose.cloud189.yml` 整段粘进 Compose 框 → Deploy**。
-> 扫码登录那步：容器起来后点容器的 **Terminal** 按钮，执行
-> `cloud189 --config /config/config.json qrlogin`，把打印出的链接用浏览器打开扫码。
-> 登录后回到 Stack 编辑页删掉 `command` 那行 → Save & Update 即恢复定时同步。
-> 卷路径 `./music`、`./data` 要和 maidong-lx 那个 Stack 指向**同一个宿主机目录**
-> （Dockge 各 stack 的相对路径基准不同，务必填绝对路径如 `/vol1/1000/docker/maidong-ktv/music`，
-> 否则两个容器看到的不是同一份数据）。
+`cloud189-sync` 和主服务在**同一份 `docker-compose.yml`** 里，同一次 Deploy 就一起起来，共用
+`MUSIC_DIR` / `DATA_DIR`（同一个宿主目录，不存在两个 Stack 路径不一致的问题）。
 
-1. 打开 `docker-compose.cloud189.yml`，把注释里的登录 command 临时启用（或直接按文件顶部说明操作）：
+1. Dockge 里 Deploy 完这个 Stack，确认 `cloud189-sync` 容器在跑（主服务能跑它就能跑）。
+2. **扫码登录一次**（容器里自带 CLI，不用改 compose、不用重建）：
 
    ```bash
-   # 临时改成登录模式
-   # command: ["sh", "-c", "cloud189 --config /config/config.json qrlogin; sleep 3600"]
-   docker compose -f docker-compose.cloud189.yml up -d
-   docker logs cloud189-sync        # 打印二维码链接，浏览器打开扫码登录
+   docker exec -it cloud189-sync cloud189 --config /config/config.json qrlogin
+   # 打印出的链接用浏览器打开扫码；也可以 docker logs cloud189-sync 看输出
    docker exec cloud189-sync ls -l /config/config.json   # 确认凭证已生成
    ```
 
-2. 把 `command` 那行删掉（恢复默认定时同步），重建：
-
-   ```bash
-   docker compose -f docker-compose.cloud189.yml up -d --force-recreate
-   ```
-
+   在 Dockge 里就是点 `cloud189-sync` 容器的 **Terminal**，执行第一行命令。
 3. 按下面「云盘目录结构」在云盘建好目录（歌曲放 `/K歌歌曲`、音源放 `/ktv-data`，可用 `CLOUD_SONGS_DIR` / `CLOUD_DATA_DIR` 改）。
 
 ### 日常用法
@@ -316,7 +309,7 @@ docker exec cloud189-sync tail -f /var/log/sync.log      # 看定时任务日志
 不覆盖服务端已加工的曲库；要大小不一致就重下设 `OVERWRITE=1`。
 
 同步结果会写到 `data/sync-status.json`（`/api/v1/health` 的 `sync` 字段可看，超过 48 小时没更新会标 `stale`）。
-想让失败自动提醒，在 `docker-compose.cloud189.yml` 里填 `SYNC_WEBHOOK_URL`（企业微信/钉钉/飞书机器人
+想让失败自动提醒，在 `.env`（或 `docker-compose.yml` 的 `cloud189-sync.environment`）里填 `SYNC_WEBHOOK_URL`（企业微信/钉钉/飞书机器人
 webhook 均可，失败必发，成功默认也发，设 `SYNC_WEBHOOK_ON_SUCCESS: "0"` 可只发失败）。
 注意：登录过期时同步会失败并触发通知，重新扫码登录即可（见「首次配置」）。
 

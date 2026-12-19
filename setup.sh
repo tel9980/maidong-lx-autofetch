@@ -33,10 +33,10 @@ else
 fi
 
 # 建目录（compose 会以这里的路径做 bind mount）
-for d in music data mv backup; do
+for d in music data mv backup cloud189-config; do
   mkdir -p "$d"
 done
-echo "==> 目录就绪：music data mv backup"
+echo "==> 目录就绪：music data mv backup cloud189-config"
 
 if [ "$NO_START" = "1" ]; then
   echo "==> 已跳过启动（--no-start）"
@@ -55,3 +55,6 @@ echo "✅ 已启动。访问："
 ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 [ -n "${ip:-}" ] && echo "   电视端  http://${ip}:8080/tv" && echo "   手机端  http://${ip}:8080/m"
 echo "   检查    docker logs -f maidong-lx"
+echo
+echo "天翼云盘同步（cloud189-sync）已一起启动，首次需扫码登录一次："
+echo "   docker exec -it cloud189-sync cloud189 --config /config/config.json qrlogin"
