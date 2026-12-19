@@ -1,0 +1,41 @@
+# 天翼云盘同步容器（可选）
+#
+# 作用：把天翼云盘里的歌曲/音源增量拉到本地卷，供 maidong-ktv 服务读取。
+# 与 maidong-lx 共享 ./music 和 ./data 两个卷，一次登录、每天定时同步。
+#
+# ── 首次使用：扫码登录（只需一次） ──────────────────────────────
+# 1) 先把下面 service 里的 command 临时改成登录：
+#      command: ["sh", "-c", "cloud189 --config /config/config.json qrlogin; sleep 3600"]
+# 2) docker compose -f docker-compose.cloud189.yml up -d
+# 3) docker logs cloud189-sync   # 终端会打印二维码链接，浏览器打开扫码
+# 4) 扫完后确认 config 已生成：
+#      docker exec cloud189-sync ls -l /config/config.json
+# 5) 把 command 删掉（恢复默认定时同步），重建容器：
+#      docker compose -f docker-compose.cloud189.yml up -d --force-recreate
+#
+# ── 日常 ────────────────────────────────────────────────────────
+# 默认每天 03:00 同步；改 CRON 环境变量即可（标准 5 段 cron）。
+# 想立即手动跑一次：
+#   docker exec cloud189-sync python3 /app/sync.py
+# 想只看不下载（dry-run）：
+#   docker exec -e DRY_RUN=1 cloud189-sync python3 /app/sync.py
+# 看日志：
+#   docker logs -f cloud189-sync
+#   docker exec cloud189-sync tail -f /var/log/sync.log
+
+services:
+  cloud189-sync:
+    build: ./cloud189-sync
+    container_name: cloud189-sync
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      CRON: "0 3 * * *"          # 每天 03:00（北京时间）
+      CLOUD_SONGS_DIR: "/K歌歌曲"  # 云盘里歌曲目录；按你实际的改
+      CLOUD_DATA_DIR: "/ktv-data" # 云盘里音源/索引目录
+      OVERWRITE: "0"              # 0=只补缺失文件（保护本地加工数据）；1=大小不一致就重下
+      # CLOUD189_FAMILY: "123456789"  # 用家庭云时填家庭 ID
+    volumes:
+      - ./cloud189-config:/config   # 登录凭证（生成后别外传、别提交 git）
+      - ./music:/music              # 与 maidong-lx 同一个歌曲卷
+      - ./data:/data                # 与 maidong-lx 同一个数据卷

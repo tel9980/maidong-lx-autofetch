@@ -36,7 +36,7 @@ docker compose up -d
 - **访问鉴权（可选）**：设置 `ACCESS_TOKEN` 后，电视/手机/API/流都要在 URL 带 `?token=` 或请求头带
   `X-Access-Token`；本地回环与 UDP 发现不受影响。默认关闭，局域网不必开。
 - **上游更新检查**：`sh check-upstream.sh` 一键对比锁定的上游 commit 与最新 commit，提示是否该升级。
-- **天翼云盘同步**：`cloud-sync.sh` 把云盘挂载目录增量同步进服务卷（详见下方「天翼云盘」一节）。
+- **天翼云盘同步**：独立 `cloud189-sync` 容器把云盘增量拉进共享卷（详见下方「天翼云盘」一节）。
 
 ### 可选环境变量（都设了才有对应行为，默认不影响现有部署）
 
@@ -51,30 +51,49 @@ docker compose up -d
 
 ## 天翼云盘（10T 当片源仓库用）
 
-云盘**不直接对电视可见**——电视只认本服务的 HTTP 地址。正确链路是：
+云盘**不直接对电视可见**——电视只认 maidong 服务的 HTTP 地址。正确链路是：
 
 ```
-天翼云盘 →(WebDAV 挂载 / 官方客户端)→ NAS 本地目录 →(cloud-sync.sh)→ 服务卷 /music + /data → 电视
+天翼云盘 →(cloud189-sync 容器每天定时拉取)→ 共享卷 ./music + ./data → maidong-lx 服务 → 电视
 ```
 
-为什么不能让服务直接读云盘：DSH 的网盘桥接只有 `list/read/search/upload/write` 五个端点，
-其中 `read` 对二进制（歌曲/视频）只返回占位说明，没法下载大文件；所以必须先在系统层把云盘挂成本地目录。
+为什么单独跑一个容器：DSH 的网盘桥接只有 list/read/search/upload/write 五个端点，`read` 对二进制
+（歌曲/视频）只返回占位文本，没法下载大文件；而 maidong 镜像也不该塞进云盘客户端。所以用
+[gowsp/cloud189](https://github.com/gowsp/cloud189) 这个活跃维护的 CLI 做一个**独立同步容器**，
+和 maidong-lx 共享 `./music`、`./data` 两个卷，一次登录、每天定时增量拉取。
 
-用法：
+### 首次配置（只做一次）
+
+1. 打开 `docker-compose.cloud189.yml`，把注释里的登录 command 临时启用（或直接按文件顶部说明操作）：
+
+   ```bash
+   # 临时改成登录模式
+   # command: ["sh", "-c", "cloud189 --config /config/config.json qrlogin; sleep 3600"]
+   docker compose -f docker-compose.cloud189.yml up -d
+   docker logs cloud189-sync        # 打印二维码链接，浏览器打开扫码登录
+   docker exec cloud189-sync ls -l /config/config.json   # 确认凭证已生成
+   ```
+
+2. 把 `command` 那行删掉（恢复默认定时同步），重建：
+
+   ```bash
+   docker compose -f docker-compose.cloud189.yml up -d --force-recreate
+   ```
+
+3. 把云盘里歌曲放 `/K歌歌曲`、音源/索引放 `/ktv-data`（用 `CLOUD_SONGS_DIR` / `CLOUD_DATA_DIR` 改）。
+
+### 日常用法
 
 ```bash
-# 1) 群晖/绿联：控制面板 → 挂载远端文件夹 / Cloud Sync，填天翼 WebDAV，挂成 /volume1/cloud/tianyi
-#    或直接跑天翼云盘 Linux 客户端，把同步目录设为 /volume1/cloud/tianyi
-
-# 2) 先预览（不改动任何文件）
-CLOUD_MOUNT=/volume1/cloud/tianyi sh cloud-sync.sh --dry-run
-
-# 3) 确认无误后实际增量同步（--ignore-existing，只补新文件，不覆盖已加工的）
-CLOUD_MOUNT=/volume1/cloud/tianyi sh cloud-sync.sh
+docker exec cloud189-sync python3 /app/sync.py           # 立即手动同步一次
+docker exec -e DRY_RUN=1 cloud189-sync python3 /app/sync.py  # 只看不下载
+docker exec cloud189-sync tail -f /var/log/sync.log      # 看定时任务日志
 ```
 
-云盘里歌曲放 `K歌歌曲/`、音源/索引放 `ktv-data/`（可用 `SONGS_SUBDIR` / `DATA_SUBDIR` 改）。
-同步后到电视端刷新曲库即可看到新歌。建议把第 2 步做成 NAS 定时任务（如每天一次）。
+默认每天 03:00（北京时间）同步，改 `CRON` 环境变量即可。同步只补本地缺失的文件（`OVERWRITE=0`），
+不覆盖服务端已加工的曲库；要大小不一致就重下设 `OVERWRITE=1`。同步后到电视端刷新曲库即可看到新歌。
+
+> ⚠️ `cloud189-config/` 目录存登录凭证，已在 `.gitignore` 排除，**不要提交或外传**。
 
 ## 方案 A：手动改服务端源码（不用镜像）
 

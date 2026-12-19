@@ -1,0 +1,2 @@
+# 这个文件内容由 CMD 启动时的 CRON 环境变量覆盖，占位即可
+0 3 * * * /usr/bin/python3 /app/sync.py >> /var/log/sync.log 2>&1
