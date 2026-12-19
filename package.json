@@ -1,0 +1,13 @@
+{
+  "name": "maidong-ktv-server",
+  "version": "1.4.2",
+  "private": true,
+  "description": "麦动 KTV 服务端（独立部署版，零 npm 依赖）",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

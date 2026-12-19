@@ -162,6 +162,18 @@ class LiveSource {
     return this._refreshing;
   }
 
+  /** 失败后的短周期退避重试（5min 起，最长 30min），避免刷新失败后要等满 24 小时 */
+  _scheduleRetry() {
+    if (this._retryTimer) return;
+    const delay = Math.min(5 * 60 * 1000 * Math.pow(2, this._fails || 0), 30 * 60 * 1000);
+    this._retryTimer = setTimeout(() => {
+      this._retryTimer = null;
+      this.refresh().catch(() => {});
+    }, delay);
+    if (this._retryTimer.unref) this._retryTimer.unref();
+    console.warn(`[live] ${Math.round(delay / 1000)}s 后重试拉取`);
+  }
+
   async _doRefresh() {
     let lastErr = null;
     for (const url of this.urls) {
@@ -178,6 +190,8 @@ class LiveSource {
         fs.writeFileSync(tmp, JSON.stringify({ meta: this.meta, channels }), 'utf8');
         fs.renameSync(tmp, this.cachePath);
         console.log(`[live] 已更新 ${channels.length} 个频道，${this.groups.length} 个分组`);
+        this._fails = 0;
+        if (this._retryTimer) { clearTimeout(this._retryTimer); this._retryTimer = null; }
         return true;
       } catch (e) {
         lastErr = e;
@@ -185,6 +199,8 @@ class LiveSource {
       }
     }
     this.meta = { ...this.meta, error: lastErr ? lastErr.message : '未知错误', fetchedAt: this.meta.fetchedAt };
+    this._fails = (this._fails || 0) + 1;
+    this._scheduleRetry();
     return false;
   }
 

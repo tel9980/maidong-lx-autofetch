@@ -169,6 +169,21 @@ docker compose up -d
   - 优雅退出（SIGTERM 时停新任务、清半截文件）、HTTP 超时/连接数上限、单 IP 直播并发限制 `LIVE_MAX_PER_IP`（默认 4）；
   - 电视端轮询改 5 秒 + ETag/304，状态没变不重复传 JSON；
   - 加 `node --test` 单测（server-utils / 索引缓存 / 目录缓存），CI 自动跑。
+- **稳定性/效率（v1.4.2）**：
+  - 下载预算加优先级：点播 > 自动缓存 > 批量；批量最多占 `DOWNLOAD_BUDGET - DOWNLOAD_RESERVED`（默认预留 2 个），批量跑满也不会把电视点播饿死；
+  - 云盘同步子进程加超时 `SYNC_CMD_TIMEOUT`（默认 1800s），CLI 卡死不会一直占着 flock；0 字节残留文件视为上次中断、自动重下；
+  - `muse.db` 句柄按 inode/mtime/size 自动重开（覆盖数据库不用重启服务），排行榜 COUNT 结果按文件签名缓存；
+  - 自动缓存失败按 30s / 2min / 5min 退避重试（最多 3 次，解析失败不重试）；
+  - 索引落盘改 debounce + 异步原子写（`CACHE_SAVE_DEBOUNCE_MS`，默认 500ms），优雅退出时 flush；
+  - `/api/v1/health` 增加 `checks`（磁盘余量 / ffmpeg / LX / 酷我最近成功时间），新增 `/api/v1/health/live`（liveness）与 `/api/v1/health/ready`（readiness，503 表示未就绪）；
+  - 磁盘水位监控：`DISK_WARN_MB`（默认 2048）以下触发 `ALERT_WEBHOOK`（6 小时最多一次），`/api/v1/health` 与 `/metrics` 可看；
+  - 新增 Prometheus 文本指标 `/metrics`（请求数 / 5xx / 慢请求 / 下载并发与排队 / 直播并发 / 磁盘余量 / uptime），`/api/v1/metrics` 计数持久化到 `DATA_DIR/metrics.json`，重启不归零；
+  - 数据自动备份到 `DATA_DIR/backup/<时间戳>/`（library-index.json、queue.json、muse.db、lx、live），默认每 24 小时一份、保留 3 份（`BACKUP_ENABLED=0` 可关）；
+  - 直播分片加 5 秒短 TTL 缓存（`LIVE_SEG_TTL_MS`，默认 5000），同频道多设备看同一分片不重复回源；
+  - 直播源刷新失败后 5min 起指数退避重试（最长 30min），不再等满 24 小时；LX 音源拉取成功后清掉残留重试定时器；
+  - `tsLibraryAll` 改异步扫描；未知 `/api/*` 路由返回 404（之前会挂到超时）；CORS 允许 `X-Access-Token`；
+  - 容器入口只在顶层目录属主不对时才 `chown -R`，曲库大时启动不再卡几分钟；
+  - 新增端到端冒烟测试（真实起 server 进程，跑 health / ready / library / library/ts / live / metrics / Prometheus）与下载预算优先级单测；`npm test` 一键跑全部测试。
 
 ### 可选环境变量（都设了才有对应行为，默认不影响现有部署）
 
@@ -188,6 +203,15 @@ docker compose up -d
 | `REQUEST_TIMEOUT_MS` | 单个 HTTP 请求最长处理时间 | `300000` |
 | `LIVE_MAX_PER_IP` | 单个 IP 同时进行的直播流数量上限 | `4` |
 | `ALERT_WEBHOOK` | 5xx 时 POST `{text, at}` 到该地址（企业微信/钉钉/飞书机器人），1 条/分钟限流 | 空（不推送） |
+| `DOWNLOAD_RESERVED` | 给点播预留的下载名额（批量下载最多占 `DOWNLOAD_BUDGET - DOWNLOAD_RESERVED`） | `2` |
+| `CACHE_SAVE_DEBOUNCE_MS` | 曲库索引落盘 debounce 毫秒数 | `500` |
+| `DISK_WARN_MB` | 磁盘余量低于该值（MB）告警 | `2048` |
+| `DISK_CHECK_INTERVAL_MS` | 磁盘水位检查间隔（毫秒，最小 60000） | `300000` |
+| `DISK_ALERT_INTERVAL_MS` | 磁盘告警最小间隔（毫秒） | `21600000`（6h） |
+| `BACKUP_ENABLED` | `0` 关闭数据自动备份 | 开 |
+| `BACKUP_INTERVAL_HOURS` | 自动备份间隔（小时，最小 1） | `24` |
+| `BACKUP_KEEP` | 保留最近几份备份 | `3` |
+| `LIVE_SEG_TTL_MS` | 直播分片缓存 TTL（毫秒，`0` 关闭） | `5000` |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
 记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。

@@ -26,6 +26,15 @@ services:
       DOWNLOAD_BUDGET: "8"
       # 落盘前要求的最小磁盘余量（MB）
       MIN_FREE_DISK_MB: "512"
+      # 给点播预留的下载名额（批量下载最多占 DOWNLOAD_BUDGET - DOWNLOAD_RESERVED）
+      DOWNLOAD_RESERVED: "2"
+      # 磁盘余量低于该值（MB）时告警（需配 ALERT_WEBHOOK 才会推送）
+      DISK_WARN_MB: "2048"
+      # 数据自动备份（默认开，每 24 小时一份、保留 3 份）
+      BACKUP_ENABLED: "1"
+      BACKUP_KEEP: "3"
+      # 直播分片短 TTL 缓存（毫秒，0 关闭）
+      LIVE_SEG_TTL_MS: "5000"
       # 可选：让容器以非 root 身份运行（默认 root，兼容 NAS 上 root 属主的挂载卷）
       # PUID: "1000"
       # PGID: "1000"

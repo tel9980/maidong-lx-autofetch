@@ -27,6 +27,8 @@ class MuseRank {
     this._dirSig = null;
     this._dirFiles = null;
     this._db = null;
+    this._dbSig = null;
+    this._countCache = new Map(); // `${dbSig}|${playlistId}` -> total（排行榜页数不重复 COUNT）
   }
 
   /** tsDir + bulkDir 的文件名集合（按两个目录 mtime 缓存），cached 判断不再逐首 existsSync。 */
@@ -47,16 +49,41 @@ class MuseRank {
     return set;
   }
 
-  available() { return fs.existsSync(this.dbPath); }
+  /** 数据库文件签名：文件被替换 / 更新后句柄自动重开，不用重启服务。 */
+  _sig() {
+    try {
+      const st = fs.statSync(this.dbPath);
+      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  available() { return this._sig() !== null; }
 
   _open() {
-    if (this._db) return this._db;
-    if (!this.available()) return null;
-    this._db = new DatabaseSync(this.dbPath, { readOnly: true });
+    const sig = this._sig();
+    if (!sig) { this.close(); return null; }
+    if (this._db && this._dbSig === sig) return this._db;
+    this.close();
+    try {
+      this._db = new DatabaseSync(this.dbPath, { readOnly: true });
+      this._dbSig = sig;
+      this._countCache.clear();
+    } catch (e) {
+      console.error('[muse-rank] 打开 muse.db 失败:', e.message);
+      this._db = null;
+      this._dbSig = null;
+      return null;
+    }
     return this._db;
   }
 
-  close() { try { this._db && this._db.close(); } catch (_) {} this._db = null; }
+  close() {
+    try { this._db && this._db.close(); } catch (_) {}
+    this._db = null;
+    this._dbSig = null;
+  }
 
   /** 排行榜歌单：[{id, name, rankType, songCount}] */
   rankPlaylists() {
@@ -83,11 +110,19 @@ class MuseRank {
   rankSongs(playlistId, page = 1, pageSize = 30) {
     const db = this._open();
     if (!db) return { songs: [], total: 0 };
-    const totalRow = db.prepare(
-      "SELECT COUNT(*) AS c FROM playlist_songs ps INNER JOIN songs s ON s.id=ps.song_id " +
-      "WHERE ps.playlist_id=? AND s.deleted_at IS NULL"
-    ).get(String(playlistId));
-    const total = totalRow ? Number(totalRow.c) : 0;
+    const cacheKey = `${this._dbSig}|${playlistId}`;
+    let total = this._countCache.get(cacheKey);
+    if (total === undefined) {
+      const totalRow = db.prepare(
+        "SELECT COUNT(*) AS c FROM playlist_songs ps INNER JOIN songs s ON s.id=ps.song_id " +
+        "WHERE ps.playlist_id=? AND s.deleted_at IS NULL"
+      ).get(String(playlistId));
+      total = totalRow ? Number(totalRow.c) : 0;
+      this._countCache.set(cacheKey, total);
+      if (this._countCache.size > 500) {
+        this._countCache.delete(this._countCache.keys().next().value);
+      }
+    }
     const offset = (Math.max(1, page) - 1) * pageSize;
     const rows = db.prepare(
       SONG_SELECT +

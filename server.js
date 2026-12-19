@@ -30,7 +30,7 @@ const { MuseRank } = require('./src/muse-rank');
 const { KtvApi } = require('./src/vendor-ktv-api');
 const dlBudget = require('./src/dl-budget');
 const {
-  createSemaphore, pruneUrlCache, capMap, etagFor, rewriteLivePlaylist, checkFreeSpace,
+  createSemaphore, pruneUrlCache, capMap, etagFor, rewriteLivePlaylist, checkFreeSpace, freeBytes,
 } = require('./src/server-utils');
 
 // ----- muse 云曲库换链（和音元官方接口，仅在服务端调用） -----
@@ -52,11 +52,67 @@ const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0 };
 // 慢请求日志阈值（毫秒）；>= 该值或 5xx 的请求会打一行日志
 const SLOW_LOG_MS = Number(process.env.SLOW_LOG_MS || 2000);
 
+// ----- 磁盘水位监控（曲库 / 数据卷；低于阈值告警，webhook 走 ALERT_WEBHOOK） -----
+const DISK_WARN_MB = Math.max(0, Number(process.env.DISK_WARN_MB || 2048) || 2048);
+const DISK_CHECK_INTERVAL_MS = Math.max(60_000, Number(process.env.DISK_CHECK_INTERVAL_MS || 300_000) || 300_000);
+const DISK_ALERT_INTERVAL_MS = Math.max(60_000, Number(process.env.DISK_ALERT_INTERVAL_MS || 6 * 3600_000) || 6 * 3600_000);
+const diskState = { checkedAt: 0, freeMB: null, warn: false, warnAt: 0 };
+
+// ----- ffmpeg 可用性（启动时探测一次，供 /health 展示） -----
+let ffmpegOk = false;
+try {
+  const r = require('child_process').spawnSync('ffmpeg', ['-version'], { timeout: 5000, stdio: 'ignore' });
+  ffmpegOk = r.status === 0;
+} catch (_) { ffmpegOk = false; }
+
+// ----- 数据备份（library-index.json / queue.json / muse.db / lx / live） -----
+const BACKUP_ENABLED = process.env.BACKUP_ENABLED !== '0';
+const BACKUP_INTERVAL_MS = Math.max(3600_000, Number(process.env.BACKUP_INTERVAL_HOURS || 24) * 3600_000);
+const BACKUP_KEEP = Math.max(1, Number(process.env.BACKUP_KEEP || 3));
+const backupState = { lastAt: 0, ok: null, error: null, lastDir: null };
+
+// ----- 直播分片短 TTL 缓存（同一频道多设备看同一分片不重复回源） -----
+const LIVE_SEG_TTL_MS = Math.max(0, Number(process.env.LIVE_SEG_TTL_MS ?? 5000));
+const LIVE_SEG_MAX_BYTES = 2 * 1024 * 1024;
+const LIVE_SEG_CACHE_MAX = 256;
+const liveSegCache = new Map(); // url -> { buf, ct, at }
+function liveSegGet(url) {
+  if (LIVE_SEG_TTL_MS <= 0) return null;
+  const hit = liveSegCache.get(url);
+  if (!hit) return null;
+  if (Date.now() - hit.at > LIVE_SEG_TTL_MS) { liveSegCache.delete(url); return null; }
+  return hit;
+}
+function liveSegSet(url, buf, ct) {
+  if (LIVE_SEG_TTL_MS <= 0 || !buf || buf.length > LIVE_SEG_MAX_BYTES) return;
+  liveSegCache.set(url, { buf, ct, at: Date.now() });
+  while (liveSegCache.size > LIVE_SEG_CACHE_MAX) liveSegCache.delete(liveSegCache.keys().next().value);
+}
+
+// ----- metrics 持久化（重启不归零）：DATA_DIR/metrics.json，60s 落一次盘 -----
+function loadPersistedMetrics() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'metrics.json'), 'utf8'));
+    if (saved && typeof saved === 'object') {
+      for (const k of ['requests', 'errors5xx', 'slow']) {
+        if (Number.isFinite(saved[k])) metrics[k] = saved[k];
+      }
+    }
+  } catch (_) { /* 首次启动没有文件 */ }
+}
+async function persistMetrics() {
+  try {
+    const tmp = path.join(DATA_DIR, 'metrics.json.tmp');
+    await fs.promises.writeFile(tmp, JSON.stringify({ requests: metrics.requests, errors5xx: metrics.errors5xx, slow: metrics.slow }), 'utf8');
+    await fs.promises.rename(tmp, path.join(DATA_DIR, 'metrics.json'));
+  } catch (_) { /* 落盘失败不影响服务 */ }
+}
+
 // 上游并发控制：避免多台电视同时点歌把 CDN / 磁盘 / ffmpeg 打满
 // 全局下载预算：server 代理缓存、cache 自动缓存、bulk 批量下载共用同一个上限（DOWNLOAD_BUDGET）
 const downloadSem = {
-  acquire: (timeoutMs) => dlBudget.acquire(timeoutMs || 30000),
-  release: () => dlBudget.release(),
+  acquire: (timeoutMs) => dlBudget.acquire(timeoutMs || 30000, 'interactive'),
+  release: () => dlBudget.release('interactive'),
   stats: () => dlBudget.stats(),
 };
 const hlsSem = createSemaphore(Math.max(1, Number(process.env.MAX_CONCURRENT_HLS || 2)));
@@ -106,7 +162,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.4.1';
+const VERSION = '1.4.2';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -185,7 +241,7 @@ async function resolveKwUrlCached(songId, quality) {
     try {
       const url = await kwUrl.resolveKwUrl(songId, quality);
       // 只缓存成功结果；失败(接口风控/变动)不缓存，下次点歌可重试
-      if (url) { kwUrlCache.set(key, { url, at: Date.now() }); capMap(kwUrlCache, 1000); }
+      if (url) { kwUrlCache.set(key, { url, at: Date.now() }); capMap(kwUrlCache, 1000); stats.kwLastOkAt = Date.now(); }
       return url;
     } finally {
       kwUrlInflight.delete(key);
@@ -452,8 +508,17 @@ async function handleApi(req, res, url) {
   }
 
   // ----- 健康 / 音源 -----
+  if (p === '/api/v1/health/live' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, uptime: Math.floor(process.uptime()) });
+  }
+  if (p === '/api/v1/health/ready' && req.method === 'GET') {
+    const checks = await healthChecks();
+    const ready = checks.disk.ok && (checks.lx.ok || checks.kw.ok);
+    return sendJson(res, ready ? 200 : 503, { ok: ready, ready, checks });
+  }
   if (p === '/api/v1/health' && req.method === 'GET') {
     const rate = (h, m) => (h + m > 0) ? Number((h / (h + m)).toFixed(3)) : null;
+    const checks = await healthChecks();
     return sendJson(res, 200, {
       app: 'maidong-ktv-server', version: VERSION, ready: sandbox.ready,
       live: { channels: liveSource.channels.length, fetchedAt: liveSource.meta.fetchedAt, error: liveSource.meta.error },
@@ -463,9 +528,12 @@ async function handleApi(req, res, url) {
       caches: {
         museUrl: { entries: museUrlCache.size, hitRate: rate(stats.museHit, stats.museMiss) },
         kwUrl: { entries: kwUrlCache.size, hitRate: rate(stats.kwHit, stats.kwMiss) },
-        songFiles: (cache.songs && Object.keys(cache.songs).length) || 0,
+        songFiles: cache.status().cached,
         queue: (queue.list && queue.list().length) || 0,
       },
+      checks,
+      disk: diskState,
+      backup: backupState,
       auth: ACCESS_TOKEN ? 'on' : 'off',
     });
   }
@@ -477,6 +545,9 @@ async function handleApi(req, res, url) {
       hls: hlsSem.stats(),
       songCache: { pending: cache.pending.length, active: cache.active },
       bulk: { running: !!bulk.state.running, done: bulk.state.done, failed: bulk.state.failed },
+      disk: diskState,
+      backup: backupState,
+      checks: await healthChecks(),
     });
   }
   if (p === '/api/v1/sources' && req.method === 'GET') {
@@ -596,7 +667,7 @@ async function handleApi(req, res, url) {
     const page = Math.max(1, Number(q.get('page') || 1));
     const pageSize = Math.min(Math.max(1, Number(q.get('pageSize') || 30)), 100);
     const keyword = (q.get('keyword') || '').trim().toLowerCase();
-    const all = tsLibraryAll();
+    const all = await tsLibraryAll();
     const filtered = keyword
       ? all.filter((e) => ((e.title || '') + ' ' + (e.singer || '')).toLowerCase().includes(keyword))
       : all;
@@ -933,16 +1004,20 @@ const tsInflight = new Map(); // filename -> Promise
 
 // /api/v1/library/ts 的目录扫描结果按目录 mtime 缓存：上万首时避免每次翻页都同步 readdir
 const tsLibCache = { sig: '', all: [] };
-function tsLibraryAll() {
+async function tsLibraryAll() {
   const dirs = [BULK_DIR, path.join(MUSIC_DIR, 'ts')];
   const entries = bulk.catalogEntries();
-  const sig = dirs.map((d) => { try { return fs.statSync(d).mtimeMs; } catch (_) { return 0; } }).join('|')
-    + '|' + entries.length;
+  let sig = '';
+  for (const d of dirs) {
+    try { sig += (await fs.promises.stat(d)).mtimeMs; } catch (_) { sig += '0'; }
+    sig += '|';
+  }
+  sig += String(entries.length);
   if (tsLibCache.sig === sig) return tsLibCache.all;
   const onDisk = new Set();
   for (const dir of dirs) {
     try {
-      for (const f of fs.readdirSync(dir)) {
+      for (const f of await fs.promises.readdir(dir)) {
         if (!f.endsWith('.part')) onDisk.add(f);
       }
     } catch (_) {}
@@ -1106,6 +1181,16 @@ function handleLiveHls(req, res, upstream, sig) {
       try { u = new URL(target); } catch (e) { return fail(new Error('invalid url')); }
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return fail(new Error('unsupported protocol'));
       if (++redirects > 6) return fail(new Error('重定向次数过多'));
+      const isSeg = /\.(ts|m4s)$/i.test(u.pathname);
+      if (isSeg) {
+        const hit = liveSegGet(u.toString());
+        if (hit) {
+          if (closed) return done();
+          res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Type': hit.ct || 'video/mp2t', 'Cache-Control': 'no-cache' });
+          res.end(hit.buf);
+          return done();
+        }
+      }
       const lib = u.protocol === 'https:' ? https : http;
       const up = lib.request({
         hostname: u.hostname, port: u.port || undefined,
@@ -1144,11 +1229,23 @@ function handleLiveHls(req, res, upstream, sig) {
         } else {
           headers['Content-Type'] = ct || 'video/mp2t';
           res.writeHead(200, headers);
+          const collect = [];
+          let collected = 0;
+          let over = false;
           upRes.on('data', (c) => {
             if (res.destroyed) { upRes.destroy(); return; }
+            if (!over && collected + c.length <= LIVE_SEG_MAX_BYTES) {
+              collect.push(c); collected += c.length;
+            } else {
+              over = true;
+            }
             if (!res.write(c)) { upRes.pause(); res.once('drain', () => upRes.resume()); }
           });
-          upRes.on('end', () => { if (!res.destroyed) res.end(); done(); });
+          upRes.on('end', () => {
+            if (!over && isSeg) liveSegSet(u.toString(), Buffer.concat(collect), ct || 'video/mp2t');
+            if (!res.destroyed) res.end();
+            done();
+          });
           upRes.on('error', fail);
         }
       });
@@ -1228,13 +1325,19 @@ const server = http.createServer((req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Headers': 'Content-Type,X-Access-Token',
     });
     return res.end();
   }
 
+  if (url.pathname === '/metrics' && req.method === 'GET') {
+    return sendPrometheus(req, res);
+  }
   if (url.pathname.startsWith('/api/')) {
-    handleApi(req, res, url).catch((e) => {
+    handleApi(req, res, url).then(() => {
+      // 未匹配到任何路由：明确回 404，别让请求一直挂到超时
+      if (!res.headersSent && !res.writableEnded) sendJson(res, 404, { error: '接口不存在' });
+    }).catch((e) => {
       console.error('[api]', url.pathname, e);
       if (!res.headersSent) sendJson(res, 500, { error: e.message });
     });
@@ -1288,6 +1391,114 @@ server.listen(PORT, '0.0.0.0', () => {
   }
 });
 
+// ---------- 健康检查细节 / 磁盘水位 / 备份 / Prometheus 指标 ----------
+async function healthChecks() {
+  const free = await freeBytes(MUSIC_DIR);
+  const freeMB = free === null ? null : Math.floor(free / 1048576);
+  const diskOk = freeMB === null || freeMB >= DISK_WARN_MB;
+  const kwOk = !!stats.kwLastOkAt && (Date.now() - stats.kwLastOkAt) < 10 * 60 * 1000;
+  return {
+    disk: { ok: diskOk, freeMB, warnMB: DISK_WARN_MB },
+    ffmpeg: { ok: ffmpegOk },
+    lx: { ok: !!sandbox.ready },
+    kw: { ok: kwOk, lastOkAt: stats.kwLastOkAt ? new Date(stats.kwLastOkAt).toISOString() : null },
+    dataDir: { ok: fs.existsSync(DATA_DIR) },
+  };
+}
+
+async function checkDisk() {
+  const free = await freeBytes(MUSIC_DIR);
+  const freeMB = free === null ? null : Math.floor(free / 1048576);
+  diskState.checkedAt = Date.now();
+  diskState.freeMB = freeMB;
+  const warn = freeMB !== null && freeMB < DISK_WARN_MB;
+  diskState.warn = warn;
+  if (warn && Date.now() - diskState.warnAt >= DISK_ALERT_INTERVAL_MS) {
+    diskState.warnAt = Date.now();
+    alertWebhook(`[maidong] 磁盘空间不足：${MUSIC_DIR} 剩余 ${freeMB}MB（阈值 ${DISK_WARN_MB}MB）`);
+  }
+  return diskState;
+}
+
+async function backupData() {
+  if (!BACKUP_ENABLED) return;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const backupRoot = path.join(DATA_DIR, 'backup');
+  const dir = path.join(backupRoot, stamp);
+  const files = [
+    ['library-index.json', 'library-index.json'],
+    ['queue.json', 'queue.json'],
+    ['muse.db', 'muse.db'],
+    ['lx/script.js', 'lx-script.js'],
+    ['lx/meta.json', 'lx-meta.json'],
+    ['live/channels.json', 'live-channels.json'],
+  ];
+  try {
+    await fs.promises.mkdir(dir, { recursive: true });
+    for (const [srcRel, dstName] of files) {
+      try {
+        await fs.promises.copyFile(path.join(DATA_DIR, srcRel), path.join(dir, dstName));
+      } catch (_) { /* 某个文件不存在就跳过 */ }
+    }
+    const dirs = (await fs.promises.readdir(backupRoot, { withFileTypes: true }))
+      .filter((d) => d.isDirectory()).map((d) => d.name).sort();
+    while (dirs.length > BACKUP_KEEP) {
+      const old = dirs.shift();
+      await fs.promises.rm(path.join(backupRoot, old), { recursive: true, force: true });
+    }
+    backupState.lastAt = Date.now();
+    backupState.ok = true;
+    backupState.error = null;
+    backupState.lastDir = dir;
+  } catch (e) {
+    backupState.lastAt = Date.now();
+    backupState.ok = false;
+    backupState.error = e.message;
+    console.error('[backup] 失败:', e.message);
+  }
+}
+
+function sendPrometheus(req, res) {
+  const d = dlBudget.stats();
+  const lines = [
+    '# HELP maidong_requests_total Total HTTP requests',
+    '# TYPE maidong_requests_total counter',
+    `maidong_requests_total ${metrics.requests}`,
+    '# TYPE maidong_errors_5xx_total counter',
+    `maidong_errors_5xx_total ${metrics.errors5xx}`,
+    '# TYPE maidong_slow_requests_total counter',
+    `maidong_slow_requests_total ${metrics.slow}`,
+    '# TYPE maidong_download_active gauge',
+    `maidong_download_active ${d.active}`,
+    '# TYPE maidong_download_waiting gauge',
+    `maidong_download_waiting ${d.waiting}`,
+    '# TYPE maidong_download_bulk_active gauge',
+    `maidong_download_bulk_active ${d.activeBulk}`,
+    '# TYPE maidong_song_cache_pending gauge',
+    `maidong_song_cache_pending ${cache.pending.length}`,
+    '# TYPE maidong_live_active gauge',
+    `maidong_live_active ${metrics.liveActive}`,
+    '# TYPE maidong_uptime_seconds gauge',
+    `maidong_uptime_seconds ${Math.floor(process.uptime())}`,
+  ];
+  if (diskState.freeMB !== null) {
+    lines.push('# TYPE maidong_disk_free_bytes gauge');
+    lines.push(`maidong_disk_free_bytes ${diskState.freeMB * 1048576}`);
+  }
+  res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(lines.join('\n') + '\n');
+}
+
+// 启动后加载持久化计数、跑一次磁盘检查、启动备份与周期任务
+loadPersistedMetrics();
+setInterval(() => { checkDisk().catch(() => {}); }, DISK_CHECK_INTERVAL_MS).unref?.();
+checkDisk().catch(() => {});
+setInterval(() => { persistMetrics().catch(() => {}); }, 60_000).unref?.();
+if (BACKUP_ENABLED) {
+  setTimeout(() => { backupData().catch(() => {}); }, 60_000).unref?.();
+  setInterval(() => { backupData().catch(() => {}); }, BACKUP_INTERVAL_MS).unref?.();
+}
+
 // ---------- 定时清理过期的直链缓存 + 遗留 .part（避免长期运行内存/磁盘只增不减） ----------
 // 只删过期的成功条目；inflight 里的在途 Promise 不碰（它们自己会 delete）。
 setInterval(() => {
@@ -1296,6 +1507,10 @@ setInterval(() => {
   capMap(museUrlCache, 1000);
   capMap(kwUrlCache, 1000);
   if (a || b) console.log(`[housekeeping] 清理过期直链缓存: muse=${a} kw=${b}`);
+  const now = Date.now();
+  for (const [k, v] of liveSegCache) {
+    if (now - v.at > LIVE_SEG_TTL_MS) liveSegCache.delete(k);
+  }
 }, 10 * 60 * 1000).unref?.();
 
 setInterval(() => {
@@ -1317,6 +1532,9 @@ async function shutdown(signal) {
   if (force.unref) force.unref();
   server.close(async () => {
     try { await cleanupStaleParts(PART_DIRS, 0); } catch (_) {}
+    try { await cache.close(); } catch (_) {}
+    try { museRank.close(); } catch (_) {}
+    try { await persistMetrics(); } catch (_) {}
     console.log('[shutdown] 已退出');
     process.exit(0);
   });

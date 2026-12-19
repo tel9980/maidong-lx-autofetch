@@ -29,6 +29,8 @@ FAMILY = os.environ.get("CLOUD189_FAMILY", "")
 STATUS_FILE = os.environ.get("SYNC_STATUS_FILE", "/data/sync-status.json")
 MANIFEST_DIR = os.environ.get("SYNC_MANIFEST_DIR", str(Path(STATUS_FILE).parent))
 WEBHOOK = os.environ.get("SYNC_WEBHOOK_URL", "")
+# 单个 cloud189 子进程的超时（秒），防止 CLI 卡死导致整次同步不结束、flock 不释放
+CMD_TIMEOUT = int(os.environ.get("SYNC_CMD_TIMEOUT", "1800") or "1800")
 
 
 def base_cmd():
@@ -39,7 +41,11 @@ def base_cmd():
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    kw.setdefault("timeout", CMD_TIMEOUT)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"命令超时（{kw['timeout']}s）: {' '.join(map(str, cmd[:3]))}") from None
 
 
 def cloud_list(cloud_dir):
@@ -158,8 +164,13 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
             continue
         target = local_root / rel
         if target.exists() and not overwrite:
-            result["skipped"] += 1
-            continue
+            try:
+                if target.stat().st_size > 0:
+                    result["skipped"] += 1
+                    continue
+            except OSError:
+                pass
+            # 0 字节残留文件视为上次中断，重新下载
         if target.exists() and overwrite and target.stat().st_size == e["size"]:
             result["skipped"] += 1
             continue

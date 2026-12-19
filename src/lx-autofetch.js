@@ -130,6 +130,7 @@ function startLxAutoFetch({ sandbox, LX_DIR, persistLx, log = console }) {
       }, null, 2), 'utf8');
       log(`[lx-autofetch] 已更新音源: ${r.name || ''} (${Object.keys(r.sources || {}).length} 源, ${(Buffer.byteLength(text) / 1024).toFixed(0)}KB) ← ${url}`);
       fails = 0; // 成功后重置退避
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; } // 成功后清掉残留的重试定时器
     } catch (e) {
       fails++;
       warn(`[lx-autofetch] 拉取/校验失败，保留现有音源 (${fails} 次):`, e.message);

@@ -974,11 +974,11 @@ class BulkDownloader {
 
   /** 单段 Range 下载（206 校验，超时/中断自动清理段文件）。 */
   async _segRange(url, dest, start, end, signal) {
-    await dlBudget.acquire();
+    await dlBudget.acquire(120000, 'bulk');
     try {
       return await this._segRangeInner(url, dest, start, end, signal);
     } finally {
-      dlBudget.release();
+      dlBudget.release('bulk');
     }
   }
 
@@ -1024,11 +1024,11 @@ class BulkDownloader {
   }
 
   async _download(url, target, redirectsLeft = 3, signal = null) {
-    await dlBudget.acquire();
+    await dlBudget.acquire(120000, 'bulk');
     try {
       return await this._downloadInner(url, target, redirectsLeft, signal);
     } finally {
-      dlBudget.release();
+      dlBudget.release('bulk');
     }
   }
 

@@ -20,6 +20,10 @@ const { checkFreeSpace } = require('./server-utils');
 const DOWNLOAD_CONCURRENCY = 2;
 // 落盘前要求的最小磁盘余量（MB），不足则本次下载失败，避免把盘写满
 const MIN_FREE_DISK_MB = Math.max(0, Number(process.env.MIN_FREE_DISK_MB || 512) || 512);
+// 自动缓存失败后的退避重试间隔（最多重试 3 次）
+const RETRY_DELAYS_MS = [30_000, 120_000, 300_000];
+// 索引落盘 debounce（毫秒）：连续缓存多首歌时合并成一次写盘
+const SAVE_DEBOUNCE_MS = Math.max(0, Number(process.env.CACHE_SAVE_DEBOUNCE_MS ?? 500));
 
 function sanitizeName(value) {
   return String(value || '')
@@ -62,6 +66,13 @@ class LibraryCache {
     this._dirSetCache = null;   // musicDir 文件名集合缓存（按目录 mtime 失效）
     this._dirSetMtime = -1;
     this._reservedFiles = new Set(); // 正在下载、尚未落盘的文件名（防并发同名）
+    this._songCount = 0;
+    this._waiters = new Map();  // songId -> Set<resolve>（waitUntilCached 事件通知）
+    this._retryTimers = new Map();
+    this._retryCount = new Map();
+    this._saveTimer = null;
+    this._saving = null;
+    this._dirty = false;
     this._load();
     fs.mkdirSync(this.musicDir, { recursive: true });
   }
@@ -92,13 +103,61 @@ class LibraryCache {
     } catch (_) {
       this.songs = {};
     }
+    this._songCount = Object.keys(this.songs).length;
   }
 
+  /** 索引落盘：debounce 合并 + 异步写（避免每首歌都同步写整份 JSON 阻塞事件循环）。 */
   _save() {
+    this._dirty = true;
+    if (this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.flush().catch((e) => console.error('[cache] 保存索引失败:', e.message));
+    }, SAVE_DEBOUNCE_MS);
+    if (this._saveTimer.unref) this._saveTimer.unref();
+  }
+
+  /** 立即把索引写盘（原子写）；返回 Promise，可 await 保证落盘。 */
+  flush() {
+    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    if (this._saving) return this._saving.then(() => this.flush());
+    if (!this._dirty) return Promise.resolve();
+    this._dirty = false;
     const payload = JSON.stringify({ version: 1, savedAt: new Date().toISOString(), songs: this.songs }, null, 2);
     const tmp = this.indexPath + '.tmp';
-    fs.writeFileSync(tmp, payload, 'utf8');
-    fs.renameSync(tmp, this.indexPath);
+    this._saving = (async () => {
+      try {
+        await fs.promises.writeFile(tmp, payload, 'utf8');
+        await fs.promises.rename(tmp, this.indexPath);
+      } catch (e) {
+        this._dirty = true;
+        throw e;
+      } finally {
+        this._saving = null;
+      }
+    })();
+    return this._saving;
+  }
+
+  /** 关闭：清掉重试定时器并把索引刷盘（优雅退出时调用）。 */
+  close() {
+    for (const t of this._retryTimers.values()) clearTimeout(t);
+    this._retryTimers.clear();
+    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    return this.flush().catch(() => {});
+  }
+
+  _notifyWaiters(songId) {
+    const set = this._waiters.get(songId);
+    if (!set) return;
+    this._waiters.delete(songId);
+    for (const resolve of set) resolve();
+  }
+
+  _clearRetry(songId) {
+    const t = this._retryTimers.get(songId);
+    if (t) { clearTimeout(t); this._retryTimers.delete(songId); }
+    this._retryCount.delete(songId);
   }
 
   has(songId) {
@@ -127,8 +186,22 @@ class LibraryCache {
     const deadline = Date.now() + timeoutMs;
     while (isInflight()) {
       if (this.has(songId)) return 'cached';
-      if (Date.now() > deadline) return 'busy';
-      await new Promise((r) => setTimeout(r, 500));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return 'busy';
+      // 事件通知：下载结束（成功/失败）时立刻唤醒，不再每 500ms 轮询
+      await new Promise((resolve) => {
+        let set = this._waiters.get(songId);
+        if (!set) { set = new Set(); this._waiters.set(songId, set); }
+        let timer = null;
+        const done = () => {
+          if (timer) clearTimeout(timer);
+          set.delete(done);
+          resolve();
+        };
+        set.add(done);
+        timer = setTimeout(done, remaining);
+        if (timer.unref) timer.unref();
+      });
     }
     return this.has(songId) ? 'cached' : 'idle';
   }
@@ -159,12 +232,15 @@ class LibraryCache {
   clearPending() {
     const n = this.pending.length;
     this.pending = [];
+    for (const t of this._retryTimers.values()) clearTimeout(t);
+    this._retryTimers.clear();
+    this._retryCount.clear();
     return n;
   }
 
   status() {
     return {
-      cached: Object.keys(this.songs).length,
+      cached: this._songCount,
       pending: this.pending.length,
       active: this.active,
       failedCount: Object.keys(this.failed).length,
@@ -179,14 +255,36 @@ class LibraryCache {
       this.activeSongs.add(job.songId);
       this._download(job)
         .catch((err) => {
-          this.failed[job.songId] = String(err && err.message || err);
+          const reason = String(err && err.message || err);
+          this.failed[job.songId] = reason;
+          this._scheduleRetry(job, reason);
         })
         .finally(() => {
           this.active -= 1;
           this.activeSongs.delete(job.songId);
+          this._notifyWaiters(job.songId);
           setImmediate(() => this._pump());
         });
     }
+  }
+
+  /** 失败退避重试：30s / 2min / 5min，最多 3 次；解析失败（无音源）不重试。 */
+  _scheduleRetry(job, reason) {
+    if (String(reason || '').includes('解析失败')) return;
+    const tries = this._retryCount.get(job.songId) || 0;
+    if (tries >= RETRY_DELAYS_MS.length) return;
+    if (this._retryTimers.has(job.songId)) return;
+    const delay = RETRY_DELAYS_MS[tries];
+    this._retryCount.set(job.songId, tries + 1);
+    const timer = setTimeout(() => {
+      this._retryTimers.delete(job.songId);
+      if (this.stopped || this.has(job.songId)) return;
+      if (this.activeSongs.has(job.songId) || this.pending.some((p) => p.songId === job.songId)) return;
+      this.pending.push({ ...job, retry: tries + 1 });
+      this._pump();
+    }, delay);
+    if (timer.unref) timer.unref();
+    this._retryTimers.set(job.songId, timer);
   }
 
   async _download(song) {
@@ -210,6 +308,8 @@ class LibraryCache {
 
     const stat = fs.statSync(path.join(this.musicDir, file));
     this._invalidateDirSet();
+    this._clearRetry(song.songId);
+    if (!this.songs[song.songId]) this._songCount += 1;
     this.songs[song.songId] = {
       songId: song.songId,
       title: song.title || '',
@@ -249,11 +349,11 @@ class LibraryCache {
     if (!space.ok) {
       throw new Error(`磁盘空间不足（剩余 ${Math.floor((space.free || 0) / 1048576)}MB，要求至少 ${MIN_FREE_DISK_MB}MB）`);
     }
-    await dlBudget.acquire();
+    await dlBudget.acquire(120000, 'normal');
     try {
       return await this._fetchToFileInner(url, target);
     } finally {
-      dlBudget.release();
+      dlBudget.release('normal');
     }
   }
 
@@ -337,6 +437,7 @@ class LibraryCache {
       const abs = path.join(this.musicDir, file);
       const stat = fs.statSync(abs);
       const lrcName = `${file.replace(/\.[^.]+$/, '')}.lrc`;
+      if (!this.songs[song.songId]) this._songCount += 1;
       this.songs[song.songId] = {
         songId: song.songId,
         title: song.title || '',
@@ -365,6 +466,7 @@ class LibraryCache {
       try { fs.unlinkSync(path.join(this.musicDir, f)); } catch (_) { /* ignore */ }
     });
     delete this.songs[songId];
+    this._songCount = Math.max(0, this._songCount - 1);
     this._invalidateDirSet();
     this._save();
     return true;

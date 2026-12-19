@@ -50,6 +50,7 @@ services:
       PRUNE: "0"                  # 1=清理云盘已删除、本地残留的文件（默认关，避免误删）
       SYNC_JOBS: "4"              # 并发下载文件数
       SYNC_RETRIES: "3"           # 单文件下载重试次数
+      SYNC_CMD_TIMEOUT: "1800"    # 单个 cloud189 子进程超时（秒），防 CLI 卡死占着锁
       # SYNC_WEBHOOK_URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx"
       # SYNC_WEBHOOK_ON_SUCCESS: "0"  # 只在失败时通知
       # CLOUD189_FAMILY: "123456789"  # 用家庭云时填家庭 ID
