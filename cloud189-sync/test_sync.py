@@ -99,5 +99,46 @@ class ManifestPruneTest(unittest.TestCase):
         self.assertTrue((self.root / "old.json").exists())
 
 
+class EvictedSkipTest(unittest.TestCase):
+    """LRU 淘汰过的文件，同步要跳过，别再拉回来。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "music"
+        self.root.mkdir()
+        self.data = Path(self._tmp.name) / "data"
+        self.data.mkdir()
+        self._orig_manifest_dir = sync.MANIFEST_DIR
+        sync.MANIFEST_DIR = str(self.data)
+        self._orig_cloud_list = sync.cloud_list
+        self._orig_download = sync.download
+
+    def tearDown(self):
+        sync.MANIFEST_DIR = self._orig_manifest_dir
+        sync.cloud_list = self._orig_cloud_list
+        sync.download = self._orig_download
+        self._tmp.cleanup()
+
+    def test_load_evicted_reads_files_map(self):
+        (self.data / "evicted.json").write_text('{"files":{"a.mp3":1,"ts/b.ts":2}}', encoding="utf-8")
+        self.assertEqual(sync.load_evicted(str(self.data)), {"a.mp3", "ts/b.ts"})
+
+    def test_load_evicted_missing_file_is_empty(self):
+        self.assertEqual(sync.load_evicted(str(self.data)), set())
+
+    def test_sync_pair_skips_evicted_files(self):
+        sync.cloud_list = lambda cloud_dir: [
+            {"rel": "a.mp3", "path": "/a.mp3", "size": 10},
+            {"rel": "b.mp3", "path": "/b.mp3", "size": 10},
+        ]
+        calls = []
+        sync.download = lambda *a, **kw: (calls.append(a), (True, "ok"))[1]
+        result = sync.sync_pair("/cloud", str(self.root), False, False, [], 1, 1, False,
+                                evicted={"a.mp3"})
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["added"], 1)
+        self.assertEqual([c[0] for c in calls], ["/b.mp3"])
+
+
 if __name__ == "__main__":
     unittest.main()

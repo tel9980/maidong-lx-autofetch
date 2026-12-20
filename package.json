@@ -1,6 +1,6 @@
 {
   "name": "maidong-ktv-server",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "private": true,
   "description": "麦动 KTV 服务端（独立部署版，零 npm 依赖）",
   "scripts": {

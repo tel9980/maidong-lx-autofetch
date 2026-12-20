@@ -37,6 +37,7 @@ process.on('unhandledRejection', (e) => onFatal('unhandledRejection', e));
 
 const { assertPublicUrl, MAX_REDIRECTS } = require('./src/url-safety');
 const { planEviction } = require('./src/cache-lru');
+const { EvictedStore } = require('./src/evicted');
 
 // 直播/代下载仅允许公网地址；内网直播源可显式设 LIVE_ALLOW_PRIVATE_HOSTS=true。
 const LIVE_ALLOW_PRIVATE_HOSTS = /^(1|true|yes|on)$/i.test(String(process.env.LIVE_ALLOW_PRIVATE_HOSTS || ''));
@@ -200,7 +201,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.4.4';
+const VERSION = '1.4.5';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -1106,6 +1107,7 @@ function handleStream(req, res, url) {
       const cached = cache.songs[song.songId];
       if (cached && cache.has(song.songId)) {
         cache.touch(song.songId); // 记录「最近唱过」，供 CACHE_MAX_GB 的 LRU 淘汰排序
+        evicted.unmark(cached.file); // 文件又回来了，告诉云盘同步可以继续管它
         serveMediaFile(req, res, path.join(MUSIC_DIR, cached.file), path.basename(cached.file));
         return true;
       }
@@ -1145,6 +1147,7 @@ function handleStream(req, res, url) {
       await proxyAndCache(remoteUrl, res, { targetPath: target, contentType: 'audio/mpeg' });
       const lrcText = await lrcPromise;
       cache.registerFile(song, file, lrcText);
+      evicted.unmark(file); // 重新缓存了：云盘同步不用再跳过它
     } catch (e) {
       console.error('[stream] 代理缓存失败:', e.message);
       const busy = /队列繁忙/.test(e.message || '');
@@ -1326,10 +1329,15 @@ const CACHE_MAX_GB = Math.max(0, Number(process.env.CACHE_MAX_GB || 0) || 0);
 const CACHE_MAX_BYTES = Math.floor(CACHE_MAX_GB * 1024 * 1024 * 1024);
 const cacheUsage = { totalBytes: 0, maxBytes: CACHE_MAX_BYTES, lastRunAt: 0, lastRemoved: 0, lastFreed: 0 };
 
+// 被 LRU 淘汰的文件记在 data/evicted.json：云盘同步（cloud189-sync）看到就跳过，
+// 否则今晚删、明晚 sync 又拉回来，白折腾。再次点歌落盘后会从记录里去掉。
+const evicted = new EvictedStore(path.join(DATA_DIR, 'evicted.json'));
+
 /** MV 文件的「最近使用」= mtime：播过一次就更新一下（10 分钟内最多一次，避免频繁写盘）。 */
 const _mvTouchAt = new Map();
 function touchMvFile(p) {
   if (!p) return;
+  evicted.unmark(path.relative(MUSIC_DIR, p).split(path.sep).join('/')); // 文件已重新落盘
   const now = Date.now();
   if (now - (_mvTouchAt.get(p) || 0) < 10 * 60 * 1000) return;
   _mvTouchAt.set(p, now);
@@ -1352,6 +1360,7 @@ async function evictCacheIfNeeded() {
     entries.push({
       kind: 'song',
       id: s.songId,
+      file: s.file,
       size: Number(s.size) || 0,
       at: Date.parse(s.lastAccessAt || s.cachedAt || 0) || 0,
       protected: protectedIds.has(s.songId),
@@ -1380,11 +1389,15 @@ async function evictCacheIfNeeded() {
     const e = entries[i];
     try {
       if (e.kind === 'song') {
-        if (cache.remove(e.id)) { removed += 1; freed += e.size; }
+        if (cache.remove(e.id)) {
+          removed += 1; freed += e.size;
+          if (e.file) evicted.mark(e.file); // 相对 MUSIC_DIR，云盘同步按这个路径跳过
+        }
       } else {
         await fs.promises.unlink(e.path);
         removed += 1;
         freed += e.size;
+        evicted.mark(path.relative(MUSIC_DIR, e.path).split(path.sep).join('/'));
       }
     } catch (_) { /* 已被删/占用，跳过 */ }
   }

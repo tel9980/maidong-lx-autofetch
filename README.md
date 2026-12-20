@@ -143,6 +143,13 @@ docker compose up -d
 > 想本地自行构建也可以：`docker compose build`（把 compose 里的 `image:` 换成 `build: .`），
 > 需要本机有 git + ffmpeg（Dockerfile 会自动装）。
 
+## 本版优化（v1.4.5）
+
+- **淘汰的文件不再被云盘同步拉回来**：LRU 淘汰时把文件名记到 `data/evicted.json`，
+  `cloud189-sync` 同步时跳过这些文件；等你在电视/手机再点这首歌、重新缓存落盘后，
+  记录会自动解除，同步恢复正常。开关 `SYNC_RESPECT_EVICTED`（默认开，`0` 关闭）。
+  这样「小主机只当缓存」时不会出现「今晚删、明晚又拉回来」的来回折腾。
+
 ## 本版优化（v1.4.4）
 
 - **本地缓存上限 + LRU 淘汰**：设 `CACHE_MAX_GB`（如 `20`）后，歌曲缓存 + MV（`music/ts`）
@@ -260,6 +267,7 @@ docker compose up -d
 | `QUEUE_SAVE_DEBOUNCE_MS` | 队列落盘 debounce 毫秒数 | `300` |
 | `LIVE_SEG_TTL_MS` | 直播分片缓存 TTL（毫秒，`0` 关闭） | `5000` |
 | `CACHE_MAX_GB` | 本地缓存上限（GB，歌曲 + MV 合计），超出按最久未使用淘汰本地文件；`0` 关闭 | `0`（compose 默认 `20`） |
+| `SYNC_RESPECT_EVICTED` | 云盘同步跳过被 LRU 淘汰过的文件（读 `data/evicted.json`）；`0` 关闭 | `1` |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
 记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。

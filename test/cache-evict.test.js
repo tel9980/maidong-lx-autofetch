@@ -59,4 +59,15 @@ test('cache eviction: 超过上限的本地 .ts 会被淘汰，队列里的不�
   }
   assert.equal(fs.existsSync(oldFile), false, `最久未用的 old.ts 应被淘汰；日志：\n${log.slice(-800)}`);
   assert.equal(fs.existsSync(newFile), true, '较新的 new.ts 应保留');
+
+  // 淘汰结果要记进 data/evicted.json，云盘同步据此跳过（否则明晚又拉回来）
+  const evictedFile = path.join(dataDir, 'evicted.json');
+  const evDeadline = Date.now() + 5000;
+  while (Date.now() < evDeadline && !fs.existsSync(evictedFile)) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(fs.existsSync(evictedFile), true, '应写出 evicted.json');
+  const evicted = JSON.parse(fs.readFileSync(evictedFile, 'utf8')).files;
+  assert.ok(evicted && evicted['ts/old.ts'], `evicted.json 应包含 ts/old.ts：${JSON.stringify(evicted)}`);
+  assert.equal(evicted['ts/new.ts'], undefined, '保留的文件不应出现在淘汰记录里');
 });

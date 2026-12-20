@@ -166,7 +166,20 @@ def prune_extra(local_root, known_rels, keep_rels, exts):
     return removed
 
 
-def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, prune):
+def load_evicted(data_dir):
+    """读服务端 LRU 淘汰记录（data/evicted.json）：这些文件是本地故意删的缓存，
+    同步时跳过，避免「今晚删、明晚又拉回来」。再次点歌后服务端会把它从记录里去掉。"""
+    try:
+        raw = json.loads((Path(data_dir) / "evicted.json").read_text(encoding="utf-8"))
+        files = raw.get("files") if isinstance(raw, dict) else raw
+        if isinstance(files, dict):
+            return {str(k).replace("\\", "/") for k in files}
+    except Exception:  # noqa: BLE001
+        pass
+    return set()
+
+
+def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, prune, evicted=None):
     local_root = Path(local_dir)
     local_root.mkdir(parents=True, exist_ok=True)
     result = {"cloud_dir": cloud_dir, "added": 0, "skipped": 0, "failed": 0, "removed": 0, "error": None}
@@ -184,6 +197,10 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
         rel = e["rel"].replace("\\", "/")
         keep_rels.add(rel)
         if exts and not rel.lower().endswith(tuple(exts)):
+            continue
+        if evicted and rel in evicted:
+            # 本地按缓存上限淘汰过它，别拉回来（再点歌时会自动重新缓存）
+            result["skipped"] += 1
             continue
         target = local_root / rel
         if target.exists() and not overwrite:
@@ -325,8 +342,13 @@ def main():
     exts = [x if x.startswith(".") else "." + x for x in args.ext]
     tag = " [DRY-RUN]" if args.dry_run else ""
     print(f"=== 天翼云盘增量同步{tag} ===")
+    evicted = set()
+    if os.environ.get("SYNC_RESPECT_EVICTED", "1") != "0":
+        evicted = load_evicted(args.data_dir)
+        if evicted:
+            print(f"（跳过 {len(evicted)} 个被本地缓存上限淘汰过的文件）")
     r1 = sync_pair(args.songs, args.music_dir, args.overwrite, args.dry_run, exts,
-                   args.jobs, args.retries, args.prune)
+                   args.jobs, args.retries, args.prune, evicted=evicted)
     r2 = sync_pair(args.data, args.data_dir, args.overwrite, args.dry_run, exts,
                    args.jobs, args.retries, args.prune)
     total_fail = r1["failed"] + r2["failed"]

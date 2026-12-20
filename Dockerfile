@@ -37,6 +37,7 @@ COPY src/bulk.js ./src/bulk.js
 COPY src/muse-rank.js ./src/muse-rank.js
 COPY src/queue.js ./src/queue.js
 COPY src/cache-lru.js ./src/cache-lru.js
+COPY src/evicted.js ./src/evicted.js
 COPY web-tv/index.html ./web/tv/index.html
 COPY web-tv/assets/app.css ./web/tv/assets/app.css
 COPY web-tv/assets/app.js ./web/tv/assets/app.js
