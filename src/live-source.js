@@ -10,6 +10,7 @@
  *   LIVE_FETCH_TIMEOUT 单次拉取超时毫秒，默认 30000
  *   LIVE_FETCH_MAXBYTES 单次拉取最大字节，默认 8MiB
  *   LIVE_CACHE_PATH   解析结果缓存路径，默认 <DATA_DIR>/live/channels.json
+ *   LIVE_TRUSTED_HOSTS 可选的可信域名白名单（逗号分隔）；未配置时只做新旧相对比较
  */
 
 const fs = require('fs');
@@ -19,6 +20,70 @@ const https = require('https');
 const { assertPublicUrl, fetchWithSafeRedirects, MAX_REDIRECTS } = require('./url-safety');
 
 const DEFAULT_URL = 'https://raw.githubusercontent.com/tel9980/LunaTV-config/main/live.m3u,https://hy.663.de5.net/live.m3u';
+const MIN_COUNT_RATIO = 0.6;        // 新频道数低于旧数据的 60% 视为数量骤降
+const MIN_HOST_OVERLAP_RATIO = 0.2; // 新旧 host 集合 Jaccard 重合度低于 20% 视为域名突变
+
+function hostOf(url) {
+  try {
+    const u = new URL(String(url));
+    return (u.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+function hostSet(channels) {
+  const set = new Set();
+  for (const c of Array.isArray(channels) ? channels : []) {
+    const h = hostOf(c && c.url);
+    if (h) set.add(h);
+  }
+  return set;
+}
+
+function normalizeTrustedHosts(value) {
+  if (value == null) return new Set();
+  if (value instanceof Set) return new Set([...value].map((s) => String(s).trim().toLowerCase()).filter(Boolean));
+  const arr = Array.isArray(value) ? value : String(value).split(',');
+  return new Set(arr.map((s) => String(s).trim().toLowerCase()).filter(Boolean));
+}
+
+/**
+ * 纯判定：订阅结果是否疑似被劫持/污染。返回 null 表示正常，否则返回中文拒绝原因。
+ * 无旧数据（首次拉取）时跳过基于基线的相对判断；不硬编码任何公网白名单。
+ * opts.trustedHosts 可选：逗号分隔字符串 / 数组 / Set，显式配置后名单外 host 一律拒绝。
+ */
+function looksCorrupt(newChannels, oldChannels, opts = {}) {
+  const next = Array.isArray(newChannels) ? newChannels : [];
+  const prev = Array.isArray(oldChannels) ? oldChannels : [];
+  const newHosts = hostSet(next);
+
+  // 白名单是显式策略，与是否有基线无关，优先检查
+  const allow = normalizeTrustedHosts(opts.trustedHosts);
+  if (allow.size) {
+    const bad = [...newHosts].filter((h) => !allow.has(h));
+    if (bad.length) return '出现非白名单域名：' + bad.slice(0, 5).join(', ');
+  }
+
+  if (!prev.length) return null; // 首次拉取：只由调用方的 >= 10 条门槛把关
+
+  if (next.length < prev.length * MIN_COUNT_RATIO) {
+    return `频道数骤降：${prev.length} → ${next.length}（低于 ${Math.round(MIN_COUNT_RATIO * 100)}%）`;
+  }
+
+  const oldHosts = hostSet(prev);
+  if (!newHosts.size) return '新频道 URL 无有效 host';
+  if (!oldHosts.size) return null; // 旧数据没有可解析 host，无从做相对比较
+
+  let overlap = 0;
+  for (const h of newHosts) if (oldHosts.has(h)) overlap++;
+  const union = new Set([...oldHosts, ...newHosts]).size;
+  const ratio = union ? overlap / union : 0;
+  if (ratio < MIN_HOST_OVERLAP_RATIO) {
+    return `域名集合突变：新旧 host 重合度 ${(ratio * 100).toFixed(1)}%（低于 ${Math.round(MIN_HOST_OVERLAP_RATIO * 100)}%）`;
+  }
+  return null;
+}
 
 function parseM3U(text) {
   const lines = String(text).replace(/\r/g, '').split('\n');
@@ -93,6 +158,7 @@ class LiveSource {
     this._timer = null;
     this._allowed = new Set(); // URL 白名单，反代 O(1) 校验
     this._byGroup = new Map(); // group → 频道数组，分组过滤 O(1)
+    this.trustedHosts = normalizeTrustedHosts(process.env.LIVE_TRUSTED_HOSTS); // 可选可信域名白名单
   }
 
   _setChannels(channels) {
@@ -159,6 +225,9 @@ class LiveSource {
         const text = await fetchText(url, this.timeout, this.maxBytes);
         const channels = parseM3U(text);
         if (channels.length < 10) throw new Error('解析出的频道数过少: ' + channels.length);
+        // 整体替换前做健全性校验：被拒时抛错走统一 catch，保留旧 channels/groups 且不写缓存
+        const corruptReason = looksCorrupt(channels, this.channels, { trustedHosts: this.trustedHosts });
+        if (corruptReason) throw new Error('订阅内容疑似异常，已保留旧数据：' + corruptReason);
         this._setChannels(channels);
         this.meta = { source: url, fetchedAt: new Date().toISOString(), count: channels.length, error: null };
         fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
@@ -204,4 +273,4 @@ class LiveSource {
   }
 }
 
-module.exports = { LiveSource, parseM3U };
+module.exports = { LiveSource, parseM3U, looksCorrupt };

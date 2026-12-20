@@ -50,12 +50,19 @@ class MainActivity : AppCompatActivity() {
     private var pageLoaded = false
     // 网页当前是否处于子页（含开机默认进的直播页），由 JS 桥接同步推送，供返回键判断。
     @Volatile private var subPageActive = false
+    // 网页弹窗（二维码/调音/已点）是否打开：返回键第一优先级是关弹窗，不切页。
+    @Volatile private var modalOpen = false
 
-    // JS 桥接：网页切页时调用 mdBridge.onPage(name)，name 为 null/'home' 表示回到首页。
+    // JS 桥接：网页切页/开关弹窗时同步状态，返回键读本地字段即可，无异步竞态。
     inner class MdBridge {
         @JavascriptInterface
         fun onPage(name: String?) {
             subPageActive = !name.isNullOrEmpty() && name != "home"
+        }
+
+        @JavascriptInterface
+        fun onModal(open: Boolean) {
+            modalOpen = open
         }
     }
 
@@ -337,6 +344,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // 只响应按下沿，且忽略长按连发（repeatCount>0），避免按住键反复切页/重建 WebView。
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) {
+            return super.onKeyDown(keyCode, event)
+        }
         if (keyCode == KeyEvent.KEYCODE_BACK && fullscreenView != null) {
             hideCustomView()
             return true
@@ -359,9 +370,10 @@ class MainActivity : AppCompatActivity() {
             webView.evaluateJavascript("window.mdGo && window.mdGo('$shortcut')", null)
             return true
         }
-        // 返回键：网页在子页（含开机默认进的直播页）时回首页，避免老人想点歌却误退出应用。
-        // subPageActive 由网页在切页时同步推送，读取本地字段即可，无异步竞态。
-        if (keyCode == KeyEvent.KEYCODE_BACK && pageLoaded && ::webView.isInitialized && fullscreenView == null && subPageActive) {
+        // 返回键优先级：弹窗 > 子页 > 历史 > 退出。
+        // 弹窗打开时即使还在首页，也必须优先关弹窗，避免误退出应用。
+        // modalOpen/subPageActive 由网页通过 mdBridge 同步推送，读取本地字段无异步竞态。
+        if (keyCode == KeyEvent.KEYCODE_BACK && pageLoaded && ::webView.isInitialized && fullscreenView == null && (modalOpen || subPageActive)) {
             webView.evaluateJavascript("window.mdBack && window.mdBack()", null)
             return true
         }

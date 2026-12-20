@@ -41,6 +41,15 @@ test('auth: isLoopback 只认本机回环地址', () => {
   assert.equal(auth.isLoopback({ socket: { remoteAddress: '192.168.1.10' } }), false);
 });
 
+test('auth: 回环地址带代理转发头时不豁免（同机反代绕过防护）', () => {
+  const base = { socket: { remoteAddress: '127.0.0.1' } };
+  assert.equal(auth.isLoopback({ ...base, headers: { 'x-forwarded-for': '203.0.113.9' } }), false);
+  assert.equal(auth.isLoopback({ ...base, headers: { 'x-real-ip': '203.0.113.9' } }), false);
+  assert.equal(auth.isLoopback({ ...base, headers: { forwarded: 'for=203.0.113.9' } }), false);
+  // 直连（无转发头）仍豁免，局域网设备照样免 token。
+  assert.equal(auth.isLoopback({ ...base, headers: {} }), true);
+});
+
 test('auth: loginHtml 含表单与错误信息', () => {
   assert.match(auth.loginHtml(), /<form method="post" action="\/login">/);
   assert.match(auth.loginHtml('<b>x</b>'), /<p class="err"><b>x<\/b><\/p>/);

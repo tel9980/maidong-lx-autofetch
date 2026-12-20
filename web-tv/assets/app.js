@@ -8,18 +8,26 @@ const withToken = (u) => {
   if (!ACCESS_TOKEN) return u;
   return u + (u.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(ACCESS_TOKEN);
 };
-const api = (p, opt) => fetch(withToken(p), opt).then(async (r) => {
+const api = (p, opt = {}) => fetchTimeout(withToken(p), opt).then(async (r) => {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
   return j;
 });
+// 统一请求超时：NAS 卡住时不要让「加载中」永久停留（老人以为死机）。
+const REQUEST_TIMEOUT_MS = 8000;
+function fetchTimeout(url, opt = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  const signal = opt.signal ? opt.signal : ctrl.signal;
+  return fetch(url, { ...opt, signal }).finally(() => clearTimeout(timer));
+}
 // 带 ETag 的轮询请求：服务端返回 304 时直接用上次的数据，省流量也省服务端序列化
 const apiCache = new Map();
 async function apiCached(p) {
   const prev = apiCache.get(p);
   const headers = {};
   if (prev && prev.etag) headers['If-None-Match'] = prev.etag;
-  const r = await fetch(withToken(p), { headers });
+  const r = await fetchTimeout(withToken(p), { headers });
   if (r.status === 304 && prev) return prev.data;
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
@@ -30,6 +38,7 @@ const esc = (v) => String(v || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 
 let currentSong = null, lyricLines = [], vocalOn = true, lyricCurTime = 0;
 let subPage = null, subTitle = '';
+let modalOpen = false; // 弹窗（二维码/调音/已点）是否打开：返回键第一优先级是关弹窗
 let liveChannels = [], liveGroups = [], liveMeta = {};
 let liveGroup = '全部', liveKeyword = '', livePage = 1, livePlaying = null;
 let liveFocusPending = false; // 开机进直播时，频道表首次渲染后把焦点落到第一个频道
@@ -50,6 +59,7 @@ function toast(msg) {
 
 // ---------- 页面切换 ----------
 function showHome() {
+  closeModals();
   stopLivePlayback();
   subPage = null;
   $('#home').classList.add('show'); $('#subpage').classList.remove('show');
@@ -59,7 +69,20 @@ function showHome() {
 function notifyPageState(name) {
   try { if (window.mdBridge && window.mdBridge.onPage) window.mdBridge.onPage(name); } catch (_) {}
 }
+// 弹窗状态同步给 APK：APK 返回键据此先关弹窗、不切页。
+function notifyModalState(open) {
+  modalOpen = open;
+  try { if (window.mdBridge && window.mdBridge.onModal) window.mdBridge.onModal(open); } catch (_) {}
+}
+function openModal(sel) {
+  $('#mask').classList.add('show');
+  $(sel).classList.add('show');
+  notifyModalState(true);
+  const first = $(sel).querySelector('.focusable, button, input, [tabindex]');
+  if (first) first.focus();
+}
 function showSub(name, title) {
+  closeModals();
   if (batchMode) { batchMode = false; batchSel.clear(); setBatchUI(false); }
   subPage = name; subTitle = title;
   $('#home').classList.remove('show'); $('#subpage').classList.add('show');
@@ -162,7 +185,7 @@ function startBulkPoll() {
 }
 function stopBulkPoll() { clearInterval(bulkPollTimer); bulkPollTimer = null; }
 $('#btnBulk').addEventListener('click', () => {
-  $('#mask').classList.add('show'); $('#bulkModal').classList.add('show');
+  openModal('#bulkModal');
   startBulkPoll();
 });
 $('#bulkClose').addEventListener('click', () => { stopBulkPoll(); closeModals(); });
@@ -258,6 +281,7 @@ const selKey = (s) => s.songId + '|' + (s.title || '');
 function songRow(s, i) {
   const div = document.createElement('div');
   div.className = 'srow focusable' + (batchMode ? ' batching' : ''); div.tabIndex = 0;
+  div.dataset.fkey = selKey(s); // 列表重渲染后按此身份恢复焦点
   const fav = favs[favKey(s)] ? ' on' : '';
   div.innerHTML = (batchMode ? `<div class="chk${batchSel.has(selKey(s)) ? ' on' : ''}">✓</div>` : '') +
     `<div class="idx">${i + 1}</div>` +
@@ -288,14 +312,16 @@ function songRow(s, i) {
   return div;
 }
 function renderSongs(songs) {
-  lastSongs = songs || [];
-  const list = $('#songList');
-  list.innerHTML = '';
-  $('#gridWrap').style.display = 'none';
-  $('#songList').style.display = 'block';
-  if (!lastSongs.length) { list.innerHTML = '<div class="empty">没有结果</div>'; updateBatchBtns(); return; }
-  lastSongs.forEach((s, i) => list.appendChild(songRow(s, i)));
-  updateBatchBtns();
+  withFocusRestore('#songList', () => {
+    lastSongs = songs || [];
+    const list = $('#songList');
+    list.innerHTML = '';
+    $('#gridWrap').style.display = 'none';
+    $('#songList').style.display = 'block';
+    if (!lastSongs.length) { list.innerHTML = '<div class="empty">没有结果</div>'; updateBatchBtns(); return; }
+    lastSongs.forEach((s, i) => list.appendChild(songRow(s, i)));
+    updateBatchBtns();
+  });
 }
 
 // ---------- 批量下载 ----------
@@ -737,20 +763,29 @@ $('#btnVocal').addEventListener('click', () => {
   applyVocalMode();
   toast(vocalOn ? '原唱模式' : '伴唱模式（中置消除人声）');
 });
-$('#btnTone').addEventListener('click', () => { $('#mask').classList.add('show'); $('#toneModal').classList.add('show'); });
+$('#btnTone').addEventListener('click', () => openModal('#toneModal'));
 $('#volSlider').addEventListener('input', () => {
   const v = $('#volSlider').value / 100;
   if (vocalGraph) vocalGraph.master.gain.setTargetAtTime(v, vocalGraph.ctx.currentTime, 0.02);
   audio.volume = v; $('#video').volume = v;
 });
-$('#btnOrder').addEventListener('click', () => { refreshQueue(); $('#mask').classList.add('show'); $('#queueModal').classList.add('show'); });
+$('#btnOrder').addEventListener('click', () => { refreshQueue(); openModal('#queueModal'); });
 $('#mask').addEventListener('click', closeModals);
 document.querySelectorAll('.modal').forEach((m) => m.addEventListener('click', (e) => e.stopPropagation()));
 function closeModals() {
   $('#mask').classList.remove('show');
   document.querySelectorAll('.modal').forEach((m) => m.classList.remove('show'));
+  notifyModalState(false);
 }
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModals(); if ($('#subpage').classList.contains('show')) showHome(); } });
+// 返回键/WebView 统一入口：有弹窗先关弹窗（返回 true 表示已消费），否则由调用方决定是否切页。
+window.mdBack = function () {
+  if (modalOpen) { closeModals(); return true; }
+  if (subPage != null) { showHome(); return true; }
+  return false;
+};
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); window.mdBack(); }
+});
 
 // ---------- 扫码点歌 ----------
 document.querySelectorAll('.glass-btn').forEach(() => {});
@@ -764,7 +799,7 @@ $('#qrClose').addEventListener('click', closeModals);
     $('#qrUrl').textContent = url;
     const box = $('#qrImg');
     if (box && window.QRCodeGen) box.innerHTML = QRCodeGen.svg(url, { size: 220 });
-    $('#mask').classList.add('show'); $('#qrModal').classList.add('show');
+    openModal('#qrModal');
   });
   $('#bottombar').appendChild(btn);
   const btnSet = document.createElement('div');
@@ -807,13 +842,36 @@ async function refreshStatus() {
   } catch (_) { $('#wifi').className = 'bad'; $('#wifi').textContent = '⚠'; }
 }
 
+// ---------- 遥控器焦点工具 ----------
+// 可见性判断：offsetParent 对 position:fixed 元素恒为 null，会误判为不可见，
+// 故改用 getBoundingClientRect + computed style，覆盖固定定位元素。
+function isVisible(el) {
+  if (!el || el.disabled) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return false;
+  const st = getComputedStyle(el);
+  return st.visibility !== 'hidden' && st.display !== 'none';
+}
+// 列表重渲染时保住焦点：用 data-fkey 记录身份，重建后聚焦同一条；
+// 若原条目已不在（被筛掉/翻页），退而求其次聚焦同容器第一条可见行。
+function withFocusRestore(containerSel, fn) {
+  const container = $(containerSel);
+  const active = document.activeElement;
+  const key = active && container && container.contains(active) ? (active.dataset.fkey || null) : null;
+  fn();
+  if (!key || !container) return;
+  const rows = [...container.querySelectorAll('[data-fkey]')].filter(isVisible);
+  const match = rows.find((e) => e.dataset.fkey === key);
+  (match || rows[0] || null)?.focus();
+}
+
 // ---------- 遥控器方向键：几何最近邻导航 ----------
 document.addEventListener('keydown', (e) => {
   const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
   if (!keys.includes(e.key)) return;
   e.preventDefault();
   const focusable = [...document.querySelectorAll('.focusable, .card, .srow, .bcard, .key, .topbar-btn, .glass-btn, .pager, .qrow, .cat-chip, #kbInput')]
-    .filter((el) => el.offsetParent !== null);
+    .filter(isVisible);
   if (!focusable.length) return;
   const cur = document.activeElement;
   let idx = focusable.indexOf(cur);
@@ -854,6 +912,7 @@ function stopLivePlayback() {
   const v = $('#liveVideo'); try { v.pause(); } catch (e) {}
   v.removeAttribute('src'); v.style.display = 'none';
   if ($('#liveEmpty')) $('#liveEmpty').style.display = 'flex';
+  setLiveStatus('');
   document.querySelectorAll('.live-row').forEach((r) => r.classList.remove('on'));
   livePlaying = null;
 }
@@ -887,36 +946,39 @@ function renderLiveCats() {
   });
 }
 function renderLiveList() {
-  let list = liveChannels;
-  if (liveGroup !== '全部') list = list.filter((c) => c.group === liveGroup);
-  const kw = liveKeyword.trim().toLowerCase();
-  if (kw) list = list.filter((c) => (c.name || '').toLowerCase().includes(kw) || (c.group || '').toLowerCase().includes(kw));
-  const pages = Math.max(1, Math.ceil(list.length / LIVE_PAGE_SIZE));
-  if (livePage > pages) livePage = pages;
-  const slice = list.slice((livePage - 1) * LIVE_PAGE_SIZE, livePage * LIVE_PAGE_SIZE);
-  $('#livePageInfo').textContent = livePage + ' / ' + pages;
-  const box = $('#liveList'); box.innerHTML = '';
-  slice.forEach((c, i) => {
-    const row = document.createElement('div');
-    row.className = 'live-row focusable' + (livePlaying === c.url ? ' on' : '');
-    row.tabIndex = 0;
-    row._chUrl = c.url; // 记录频道 URL，播放时只更新 class 不重建列表（保住遥控器焦点）
-    const idx = document.createElement('span'); idx.className = 'idx';
-    idx.textContent = String((livePage - 1) * LIVE_PAGE_SIZE + i + 1).padStart(2, '0');
-    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = c.name;
-    const gp = document.createElement('span'); gp.className = 'gp'; gp.textContent = c.group;
-    row.appendChild(idx); row.appendChild(nm); row.appendChild(gp);
-    row.addEventListener('click', () => playLive(c, false));
-    box.appendChild(row);
+  withFocusRestore('#liveList', () => {
+    let list = liveChannels;
+    if (liveGroup !== '全部') list = list.filter((c) => c.group === liveGroup);
+    const kw = liveKeyword.trim().toLowerCase();
+    if (kw) list = list.filter((c) => (c.name || '').toLowerCase().includes(kw) || (c.group || '').toLowerCase().includes(kw));
+    const pages = Math.max(1, Math.ceil(list.length / LIVE_PAGE_SIZE));
+    if (livePage > pages) livePage = pages;
+    const slice = list.slice((livePage - 1) * LIVE_PAGE_SIZE, livePage * LIVE_PAGE_SIZE);
+    $('#livePageInfo').textContent = livePage + ' / ' + pages;
+    const box = $('#liveList'); box.innerHTML = '';
+    slice.forEach((c, i) => {
+      const row = document.createElement('div');
+      row.className = 'live-row focusable' + (livePlaying === c.url ? ' on' : '');
+      row.tabIndex = 0;
+      row.dataset.fkey = c.url; // 列表重渲染后按频道 URL 恢复焦点
+      row._chUrl = c.url; // 记录频道 URL，播放时只更新 class 不重建列表（保住遥控器焦点）
+      const idx = document.createElement('span'); idx.className = 'idx';
+      idx.textContent = String((livePage - 1) * LIVE_PAGE_SIZE + i + 1).padStart(2, '0');
+      const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = c.name;
+      const gp = document.createElement('span'); gp.className = 'gp'; gp.textContent = c.group;
+      row.appendChild(idx); row.appendChild(nm); row.appendChild(gp);
+      row.addEventListener('click', () => playLive(c, false));
+      box.appendChild(row);
+    });
+    if (!slice.length) box.innerHTML = '<div class="empty">' + (kw ? '没有匹配的频道' : '该分组暂无频道') + '</div>';
+    // 开机默认进直播时，频道行异步渲染完把焦点落到第一个频道，老人按确定键即播放。
+    // 仅首次加载生效，避免打字筛选/翻页时抢走搜索框焦点。
+    if (liveFocusPending && slice.length) {
+      liveFocusPending = false;
+      const first = box.querySelector('.live-row');
+      if (first) first.focus();
+    }
   });
-  if (!slice.length) box.innerHTML = '<div class="empty">' + (kw ? '没有匹配的频道' : '该分组暂无频道') + '</div>';
-  // 开机默认进直播时，频道行异步渲染完把焦点落到第一个频道，老人按确定键即播放。
-  // 仅首次加载生效，避免打字筛选/翻页时抢走搜索框焦点。
-  if (liveFocusPending && slice.length) {
-    liveFocusPending = false;
-    const first = box.querySelector('.live-row');
-    if (first) first.focus();
-  }
 }
 // 直播频道筛选：输入防抖，避免每敲一个字就重排列表（保住遥控器焦点）
 let liveFilterTimer = null;
@@ -925,6 +987,13 @@ $('#liveKeywordInput').addEventListener('input', (e) => {
   clearTimeout(liveFilterTimer);
   liveFilterTimer = setTimeout(() => { livePage = 1; renderLiveList(); }, 200);
 });
+function setLiveStatus(msg) {
+  const el = $('#liveStatus');
+  if (!el) return;
+  if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.textContent = msg;
+  el.style.display = 'block';
+}
 function playLive(ch, isAuto) {
   if (!isAuto) liveAutoTried = 0; // 手动选台重置自动换台计数
   $('#audio').pause();
@@ -932,16 +1001,19 @@ function playLive(ch, isAuto) {
   livePlaying = ch.url;
   const v = $('#liveVideo');
   $('#liveEmpty').style.display = 'none';
+  setLiveStatus('⏳ 缓冲中，请稍候…');
   v.style.display = 'block';
   $('#subNp .t').textContent = ch.name;
   $('#subNp .s').textContent = ch.group + ' · 直播';
   const src = withToken('/live/hls?url=' + encodeURIComponent(ch.url));
+  v.addEventListener('playing', () => setLiveStatus(''), { once: true });
+  v.addEventListener('canplay', () => setLiveStatus(''), { once: true });
   if (window.Hls && Hls.isSupported()) {
     liveHls = new Hls({ manifestLoadingTimeOut: 30000, manifestLoadingMaxRetry: 2 });
     liveHls.on(Hls.Events.ERROR, (_, data) => {
       if (data.fatal) {
-        if (liveAutoTried < 3) { toast('频道加载失败，自动换台…'); liveAutoNext(); }
-        else toast('暂无法播放，请手动换一个');
+        if (liveAutoTried < 3) { setLiveStatus('⚠ 频道加载失败，自动换台中…'); toast('频道加载失败，自动换台…'); liveAutoNext(); }
+        else { setLiveStatus('❌ 暂无法播放，请手动换一个频道'); toast('暂无法播放，请手动换一个'); }
       }
     });
     liveHls.loadSource(src); liveHls.attachMedia(v);
@@ -1029,11 +1101,7 @@ window.mdGo = function (page) {
   if (Object.prototype.hasOwnProperty.call(titles, page)) { showSub(page, titles[page]); return true; }
   return false;
 };
-// 遥控器返回键：在任何子页（含直播）按返回都回首页；在首页按返回由 APK 退出应用。
-window.mdBack = function () {
-  if (subPage != null) { showHome(); return true; }
-  return false;
-};
+// 遥控器返回键 window.mdBack 定义在弹窗辅助区（关弹窗优先于切页）。
 // 首页数字键快捷：1 = K歌(歌名搜索)，2 = 直播。仅首页生效，搜索页/输入框照常接受数字。
 document.addEventListener('keydown', (e) => {
   if (!$('#home').classList.contains('show')) return;

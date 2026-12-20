@@ -5,7 +5,7 @@
 通过 cloud189 -j ls -R 列出云盘文件，和本地卷按路径+大小比对。
 
 稳定性要点：
-- 下载先写 `<目标>.part`，校验大小后再原子 rename，避免断网留下半截文件被当成已完成；
+- 下载先写 `<目标>.part`，校验大小/哈希后再原子 rename，避免断网留下半截文件被当成已完成；
 - 每个文件失败自动重试（默认 3 次，指数退避）；
 - 多线程并发下载（默认 4 个文件）；
 - PRUNE=1 时可清理云盘已删除、本地残留的文件（默认关闭，保护本地数据）；
@@ -14,6 +14,7 @@
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -88,8 +89,22 @@ def cloud_list(cloud_dir):
     return out
 
 
-def download(cloud_path, local_file, expected_size, dry_run, retries):
-    """原子下载：写 .part → 校验大小 → rename。失败按次数重试。"""
+def file_sha256(path, chunk=1024 * 1024):
+    """流式算 sha256，大文件不用一次读进内存。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def download(cloud_path, local_file, expected_size, dry_run, retries,
+             expected_hash=None, hash_out=None):
+    """原子下载：写 .part → 校验大小/哈希 → rename。失败按次数重试。
+
+    expected_hash 是上次成功同步记下的 sha256（已知好内容）；传了就必须哈希校验通过
+    才 rename，防止上游同尺寸损坏/投毒内容覆盖掉正式文件。hash_out 用于回传新文件的哈希。
+    """
     local_file.parent.mkdir(parents=True, exist_ok=True)
     if dry_run:
         return True, "dry-run"
@@ -107,8 +122,15 @@ def download(cloud_path, local_file, expected_size, dry_run, retries):
             elif expected_size and part.stat().st_size != expected_size:
                 last_msg = f"大小不符 期望 {expected_size} 实际 {part.stat().st_size}"
             else:
-                os.replace(part, local_file)  # 原子替换，避免半截文件被当成完成
-                return True, "ok"
+                digest = file_sha256(part)
+                if expected_hash and digest != expected_hash:
+                    # 同尺寸但内容变了/损坏：不覆盖正式文件，保留失败信息让下次重试
+                    last_msg = f"哈希不符 期望 {expected_hash[:12]} 实际 {digest[:12]}"
+                else:
+                    os.replace(part, local_file)  # 原子替换，避免半截文件被当成完成
+                    if hash_out is not None:
+                        hash_out["value"] = digest
+                    return True, "ok"
         except Exception as e:  # noqa: BLE001
             last_msg = str(e)[:200]
         finally:
@@ -143,6 +165,68 @@ def save_manifest(local_dir, rels):
         os.replace(tmp, p)
     except Exception as e:  # noqa: BLE001
         print(f"! 写 manifest 失败: {e}", file=sys.stderr)
+
+
+def hash_manifest_path(local_dir):
+    """哈希清单和 rel 清单放同一目录；独立成文件，不改老 manifest 的格式。"""
+    safe = str(local_dir).strip("/").replace("/", "_") or "root"
+    return Path(MANIFEST_DIR) / f"sync-hashes-{safe}.json"
+
+
+def load_hashes(local_dir):
+    """读 {rel: sha256}；文件不存在或格式不认识就当空，保持向后兼容。"""
+    try:
+        data = json.loads(hash_manifest_path(local_dir).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def save_hashes(local_dir, hashes):
+    try:
+        p = hash_manifest_path(local_dir)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(hashes, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception as e:  # noqa: BLE001
+        print(f"! 写 hash manifest 失败: {e}", file=sys.stderr)
+
+
+def needs_redownload(rel, target, expected_size, hashes, hash_fn=None, backfill=None):
+    """同尺寸时是否要重下：无 manifest 记录则信任 size（首次升级平滑），有记录则严格比 hash。
+
+    返回 (是否重下, 已知 hash)；已知 hash 交给 download 校验，避免把损坏内容覆盖成正式文件。
+    backfill 不为 None 时，首次升级会把当前本地文件的 hash 记进去（只算一次），
+    下次再遇到同尺寸就能比出来；本次仍按 size 信任、不重下，保证升级平滑。
+    """
+    hash_fn = hash_fn or file_sha256
+    known = hashes.get(rel)
+    if not target.exists():
+        # 本地缺失：用远端内容重建，不拿旧 hash 校验（远端可能已合法换源/更新）
+        return True, None
+    try:
+        if target.stat().st_size != expected_size:
+            # 尺寸变化 = 远端内容已合法变更，直接重下并采信新内容；旧 hash 已失效，不能当期望值
+            return True, None
+    except OSError:
+        return True, None
+    if not known:
+        # 首次升级：没有记录，同尺寸就信任；顺手补一次基线 hash，之后才比得出来
+        if backfill is not None:
+            try:
+                backfill[rel] = hash_fn(target)
+            except OSError as e:
+                print(f"  ! 算哈希失败 {rel}: {e}", file=sys.stderr)
+        return False, None
+    try:
+        actual = hash_fn(target)
+    except OSError as e:
+        print(f"  ! 算哈希失败 {rel}: {e}", file=sys.stderr)
+        return True, known
+    return actual != known, known
 
 
 def prune_extra(local_root, known_rels, keep_rels, exts):
@@ -193,6 +277,8 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
 
     todo = []
     keep_rels = set()
+    hashes = load_hashes(local_dir)
+    new_hashes = dict(hashes)
     for e in entries:
         rel = e["rel"].replace("\\", "/")
         keep_rels.add(rel)
@@ -211,16 +297,22 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
             except OSError:
                 pass
             # 0 字节残留文件视为上次中断，重新下载
-        if target.exists() and overwrite and target.stat().st_size == e["size"]:
-            result["skipped"] += 1
-            continue
-        todo.append((rel, e, target))
+        if overwrite:
+            need, known = needs_redownload(rel, target, e["size"], hashes, backfill=new_hashes)
+            if not need:
+                result["skipped"] += 1
+                continue
+        else:
+            known = hashes.get(rel)
+        # 有记录时把它作为期望哈希，下载内容不符就不许覆盖本地文件
+        todo.append((rel, e, target, known))
 
+    futures = []
     if todo:
         # 磁盘预检：算好本次要下的总大小，剩余空间不够就直接终止，避免下载一半把盘写满
         min_free_mb = int(os.environ.get("SYNC_MIN_FREE_MB", "512") or "512")
         try:
-            needed = sum(int(e.get("size") or 0) for _, e, _ in todo)
+            needed = sum(int(e.get("size") or 0) for _, e, _, _ in todo)
             free = shutil.disk_usage(local_root).free
             if free < needed + min_free_mb * 1024 * 1024:
                 msg = (f"磁盘空间不足：需要下载 {needed // 1024 // 1024}MB，"
@@ -233,8 +325,9 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
             print(f"! 磁盘空间检查失败（忽略）: {e}", file=sys.stderr)
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
             futures = [
-                (rel, e, target, pool.submit(download, e["path"], target, e["size"], dry_run, retries))
-                for rel, e, target in todo
+                (rel, e, target, pool.submit(download, e["path"], target, e["size"],
+                                             dry_run, retries, expected_hash))
+                for rel, e, target, expected_hash in todo
             ]
             for rel, e, target, fut in futures:
                 ok, msg = fut.result()
@@ -244,6 +337,20 @@ def sync_pair(cloud_dir, local_dir, overwrite, dry_run, exts, jobs, retries, pru
                 else:
                     result["failed"] += 1
                     print(f"  ! {rel} 下载失败: {msg}", file=sys.stderr)
+
+    # 只给本次真的下载成功的文件记哈希：跳过/失败的不动，避免每次重算大文件
+    for rel, _, target, fut in futures:
+        ok, _ = fut.result()
+        if not ok:
+            continue
+        if dry_run:  # dry-run 没真下载，别拿旧文件误记
+            continue
+        try:
+            new_hashes[rel] = file_sha256(target)
+        except OSError:
+            pass
+    if new_hashes != hashes:
+        save_hashes(local_dir, new_hashes)
 
     known = load_manifest(local_dir)
     if prune:

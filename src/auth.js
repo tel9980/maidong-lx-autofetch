@@ -117,8 +117,15 @@ function suppliedToken(req, url, options = {}) {
 }
 
 function isLoopback(req) {
-  const remote = req.socket.remoteAddress || '';
-  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  const remote = (req.socket && req.socket.remoteAddress) || '';
+  const isLocalAddr = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!isLocalAddr) return false;
+  // host 网络 + 同机反代（nginx/caddy → 127.0.0.1:8080）时，remoteAddress 也是回环，
+  // 但请求实际来自公网。只要带代理转发头就视为非直连，不豁免 token（fail-closed：
+  // 攻击者伪造该头只会让自己也需要 token，不会放宽权限）。
+  const headers = req.headers || {};
+  const forwarded = headers['x-forwarded-for'] || headers['x-real-ip'] || headers['forwarded'];
+  return !forwarded;
 }
 
 function loginHtml(error = '') {
