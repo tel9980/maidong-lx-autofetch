@@ -184,7 +184,7 @@ function handleLogin(req, res, url, readBody) {
 function authorize(req, res, url) {
   req.mdRole = 'admin'; // 默认：未启用鉴权 / 回环 / 管理员；客人分支会改写为 guest
   if (!ACCESS_TOKEN) return true;
-  if (isLoopback(req)) return true;
+  const local = isLoopback(req);
   const qToken = url.searchParams.get('token');
   const supplied = suppliedToken(req, url);
   const isSecure = isSecureRequest(req);
@@ -204,6 +204,7 @@ function authorize(req, res, url) {
     res.setHeader('Set-Cookie', cookieValue);
   }
   if (supplied === ACCESS_TOKEN) return true;
+  if (local) return true; // 回环请求已过 ?token= 洗白，跳过 guest 判定与 401
 
   // 客人限时 token：仅白名单接口放行；页面入口走 302 种 md_guest cookie（手机端零改动）。
   const guestToken = findGuestToken(req, url);
