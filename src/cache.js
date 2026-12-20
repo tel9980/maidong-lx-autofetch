@@ -167,6 +167,19 @@ class LibraryCache {
     return this._dirSet().has(song.file);
   }
 
+  /**
+   * 记录一次访问（本地缓存 LRU 淘汰的依据）。
+   * 只在本地文件还在时更新；时间写入索引，重启后仍然有效。
+   */
+  touch(songId) {
+    const song = this.songs[songId];
+    if (!song) return;
+    const now = new Date().toISOString();
+    if (song.lastAccessAt === now) return;
+    song.lastAccessAt = now;
+    this._save();
+  }
+
   list() {
     const dir = this._dirSet();
     return Object.values(this.songs)
@@ -462,6 +475,7 @@ class LibraryCache {
         lrc: lrcText && fs.existsSync(path.join(this.musicDir, lrcName)) ? lrcName : null,
         size: stat.size,
         cachedAt: new Date().toISOString(),
+        lastAccessAt: new Date().toISOString(),
       };
       delete this.failed[song.songId];
       this._invalidateDirSet();

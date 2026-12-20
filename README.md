@@ -143,6 +143,12 @@ docker compose up -d
 > 想本地自行构建也可以：`docker compose build`（把 compose 里的 `image:` 换成 `build: .`），
 > 需要本机有 git + ffmpeg（Dockerfile 会自动装）。
 
+## 本版优化（v1.4.4）
+
+- **本地缓存上限 + LRU 淘汰**：设 `CACHE_MAX_GB`（如 `20`）后，歌曲缓存 + MV（`music/ts`）
+  合计超过上限就按「最久没唱」淘汰本地文件（队列里/正在下载的不动）。淘汰只删本地副本和索引条目，
+  云盘原件与在线音源不受影响，下次点歌自动重新缓存——小主机可以只当缓存用。
+
 ## 本版优化（v1.4.3）
 
 - **队列实时推送**：新增 `GET /api/v1/events`（SSE），电视端点歌列表从 5 秒轮询改为订阅推送，
@@ -161,7 +167,6 @@ docker compose up -d
 - **电视端扫码点歌**：弹窗里显示真二维码（内置零依赖 QR 生成器 `qr.js`），手机扫码直接进 `/m`。
 - **一键部署**：新增 `.env.example` + `setup.sh`；compose 里的端口/目录/并发都可用 `.env` 覆盖。
 - **健康检查**：Docker healthcheck 改打 `/api/v1/health/ready`（未就绪时不再误判为健康）。
-
 ## 本版优化（v1.3.0）
 
 - **云盘同步更稳**：下载先写 `.part` 再原子改名 + 校验大小，断网不会留下半截文件被当成"已完成"；
@@ -254,6 +259,7 @@ docker compose up -d
 | `RANGE_WAIT_MS` | 未缓存歌曲带 Range 时等待落盘的上限（毫秒） | `60000` |
 | `QUEUE_SAVE_DEBOUNCE_MS` | 队列落盘 debounce 毫秒数 | `300` |
 | `LIVE_SEG_TTL_MS` | 直播分片缓存 TTL（毫秒，`0` 关闭） | `5000` |
+| `CACHE_MAX_GB` | 本地缓存上限（GB，歌曲 + MV 合计），超出按最久未使用淘汰本地文件；`0` 关闭 | `0`（compose 默认 `20`） |
 
 电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
 记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。

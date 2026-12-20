@@ -36,6 +36,7 @@ process.on('uncaughtException', (e) => onFatal('uncaughtException', e));
 process.on('unhandledRejection', (e) => onFatal('unhandledRejection', e));
 
 const { assertPublicUrl, MAX_REDIRECTS } = require('./src/url-safety');
+const { planEviction } = require('./src/cache-lru');
 
 // 直播/代下载仅允许公网地址；内网直播源可显式设 LIVE_ALLOW_PRIVATE_HOSTS=true。
 const LIVE_ALLOW_PRIVATE_HOSTS = /^(1|true|yes|on)$/i.test(String(process.env.LIVE_ALLOW_PRIVATE_HOSTS || ''));
@@ -199,7 +200,7 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.4.3';
+const VERSION = '1.4.4';
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -759,6 +760,7 @@ async function handleApi(req, res, url) {
       songCache: { pending: cache.pending.length, active: cache.active },
       bulk: { running: !!bulk.state.running, done: bulk.state.done, failed: bulk.state.failed },
       disk: diskState,
+      cache: cacheUsage,
       backup: backupState,
       checks: await healthChecks(),
     });
@@ -1103,6 +1105,7 @@ function handleStream(req, res, url) {
     const serve = () => {
       const cached = cache.songs[song.songId];
       if (cached && cache.has(song.songId)) {
+        cache.touch(song.songId); // 记录「最近唱过」，供 CACHE_MAX_GB 的 LRU 淘汰排序
         serveMediaFile(req, res, path.join(MUSIC_DIR, cached.file), path.basename(cached.file));
         return true;
       }
@@ -1316,6 +1319,85 @@ function proxyAndCacheInner(remoteUrl, res, opts = {}) {
 // ---------- /ts/<filename>：muse.db 原生曲库 .ts 缓存（与 muse.db 条目同名对应） ----------
 
 const TS_DIR = path.join(MUSIC_DIR, 'ts');
+
+// ---------- 本地缓存上限（CACHE_MAX_GB）：超出就按「最久没唱」淘汰，只删本地副本 ----------
+// 小主机只把本地当缓存：删掉的只是本地文件 + 索引条目，云盘原件/在线音源不受影响，下次点歌会重新缓存。
+const CACHE_MAX_GB = Math.max(0, Number(process.env.CACHE_MAX_GB || 0) || 0);
+const CACHE_MAX_BYTES = Math.floor(CACHE_MAX_GB * 1024 * 1024 * 1024);
+const cacheUsage = { totalBytes: 0, maxBytes: CACHE_MAX_BYTES, lastRunAt: 0, lastRemoved: 0, lastFreed: 0 };
+
+/** MV 文件的「最近使用」= mtime：播过一次就更新一下（10 分钟内最多一次，避免频繁写盘）。 */
+const _mvTouchAt = new Map();
+function touchMvFile(p) {
+  if (!p) return;
+  const now = Date.now();
+  if (now - (_mvTouchAt.get(p) || 0) < 10 * 60 * 1000) return;
+  _mvTouchAt.set(p, now);
+  if (_mvTouchAt.size > 5000) _mvTouchAt.clear();
+  fs.promises.utimes(p, new Date(now), new Date(now)).catch(() => {});
+}
+
+/**
+ * 统计本地缓存占用（歌曲 + MV），超出 CACHE_MAX_GB 就按最久未使用淘汰。
+ * 队列里 / 正在下载的条目会被保护；MV 目前只按 mtime 排序，不做保护。
+ */
+async function evictCacheIfNeeded() {
+  const protectedIds = new Set();
+  try { for (const it of queue.list()) if (it && it.songId) protectedIds.add(it.songId); } catch (_) {}
+  try { const cur = queue.current(); if (cur && cur.songId) protectedIds.add(cur.songId); } catch (_) {}
+  for (const id of cache.activeSongs) protectedIds.add(id);
+
+  const entries = [];
+  for (const s of cache.list()) {
+    entries.push({
+      kind: 'song',
+      id: s.songId,
+      size: Number(s.size) || 0,
+      at: Date.parse(s.lastAccessAt || s.cachedAt || 0) || 0,
+      protected: protectedIds.has(s.songId),
+    });
+  }
+  for (const dir of new Set([TS_DIR, BULK_DIR])) {
+    let names = [];
+    try { names = await fs.promises.readdir(dir); } catch (_) { continue; }
+    for (const n of names) {
+      if (!/\.(ts|ls)$/i.test(n)) continue;
+      const p = path.join(dir, n);
+      try {
+        const st = await fs.promises.stat(p);
+        entries.push({ kind: 'mv', path: p, size: st.size, at: st.mtimeMs, protected: false });
+      } catch (_) { /* 并发删除，忽略 */ }
+    }
+  }
+  const plan = planEviction(entries, CACHE_MAX_BYTES);
+  cacheUsage.totalBytes = plan.total;
+  cacheUsage.lastRunAt = Date.now();
+  if (!plan.over) return;
+
+  let removed = 0;
+  let freed = 0;
+  for (const i of plan.remove) {
+    const e = entries[i];
+    try {
+      if (e.kind === 'song') {
+        if (cache.remove(e.id)) { removed += 1; freed += e.size; }
+      } else {
+        await fs.promises.unlink(e.path);
+        removed += 1;
+        freed += e.size;
+      }
+    } catch (_) { /* 已被删/占用，跳过 */ }
+  }
+  cacheUsage.lastRemoved = removed;
+  cacheUsage.lastFreed = freed;
+  cacheUsage.totalBytes = Math.max(0, plan.total - freed);
+  if (removed) {
+    console.log(`[cache] 超出上限 ${CACHE_MAX_GB}GB，按最久未播放淘汰 ${removed} 个文件，释放 ${Math.round(freed / 1048576)}MB`);
+  }
+  if (plan.stillOver) {
+    console.log(`[cache] 仍有 ${Math.round((plan.total - freed) / 1048576)}MB 超出上限（在队列/播放中的文件已跳过）`);
+  }
+}
 const tsInflight = new Map(); // filename -> Promise
 
 // /api/v1/library/ts 的目录扫描结果按目录 mtime 缓存：上万首时避免每次翻页都同步 readdir
@@ -1354,6 +1436,7 @@ async function tsLibraryAll() {
 async function handleHls(req, res, no, file) {
   const src = await findMvSource(no);
   if (!src) return sendJson(res, 404, { error: '服务器未缓存该 MV' });
+  touchMvFile(src);
   if (file === 'index.m3u8') {
     let playlist;
     await hlsSem.acquire(60_000);
@@ -1390,10 +1473,12 @@ async function handleTs(req, res, filename, query) {
   // 1) NAS 缓存命中 → 局域网直接服务（支持 Range 断点续传）
   //    优先查 muse.db 原名文件（app 点歌缓存），再回查「歌手 - 歌名.ts」（全库批量下载落盘名）
   if (await statSize(target) > 0) {
+    touchMvFile(target);
     return serveMediaFile(req, res, target, filename, tsContentType(filename));
   }
   const friendly = bulk.findExistingByMuseFile(filename);
   if (friendly) {
+    touchMvFile(friendly);
     return serveMediaFile(req, res, friendly, path.basename(friendly), tsContentType(filename));
   }
 
@@ -1834,12 +1919,22 @@ function sendPrometheus(req, res) {
     lines.push('# TYPE maidong_disk_free_bytes gauge');
     lines.push(`maidong_disk_free_bytes ${diskState.freeMB * 1048576}`);
   }
+  if (cacheUsage.maxBytes > 0) {
+    lines.push('# TYPE maidong_cache_bytes gauge');
+    lines.push(`maidong_cache_bytes ${cacheUsage.totalBytes}`);
+    lines.push('# TYPE maidong_cache_max_bytes gauge');
+    lines.push(`maidong_cache_max_bytes ${cacheUsage.maxBytes}`);
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(lines.join('\n') + '\n');
 }
 
 // 启动后加载持久化计数、跑一次磁盘检查、启动备份与周期任务
 loadPersistedMetrics();
+if (CACHE_MAX_BYTES > 0) {
+  const delay = Math.max(0, Number(process.env.CACHE_EVICT_DELAY_MS ?? 60_000) || 0);
+  setTimeout(() => { evictCacheIfNeeded().catch(() => {}); }, delay).unref?.();
+}
 setInterval(() => { checkDisk().catch(() => {}); }, DISK_CHECK_INTERVAL_MS).unref?.();
 checkDisk().catch(() => {});
 setInterval(() => { persistMetrics().catch(() => {}); }, 60_000).unref?.();
@@ -1860,6 +1955,7 @@ setInterval(() => {
   for (const [k, v] of liveSegCache) {
     if (now - v.at > LIVE_SEG_TTL_MS) liveSegCache.delete(k);
   }
+  evictCacheIfNeeded().catch(() => {});
 }, 10 * 60 * 1000).unref?.();
 
 setInterval(() => {

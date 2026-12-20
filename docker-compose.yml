@@ -44,6 +44,7 @@ services:
       DOWNLOAD_BUDGET: "${DOWNLOAD_BUDGET:-8}"
       # 落盘前要求的最小磁盘余量（MB）
       MIN_FREE_DISK_MB: "${MIN_FREE_DISK_MB:-512}"
+      CACHE_MAX_GB: "${CACHE_MAX_GB:-20}"
       # 给点播预留的下载名额（批量下载最多占 DOWNLOAD_BUDGET - DOWNLOAD_RESERVED）
       DOWNLOAD_RESERVED: "${DOWNLOAD_RESERVED:-2}"
       # 磁盘余量低于该值（MB）时告警（需配 ALERT_WEBHOOK 才会推送）
