@@ -60,6 +60,8 @@ services:
       LIVE_SEG_TTL_MS: "5000"
       # 可选访问令牌（留空 = 不鉴权，局域网可用）
       ACCESS_TOKEN: "${ACCESS_TOKEN:-}"
+      # 可选客人邀请签名密钥（留空 = 跟随 ACCESS_TOKEN）
+      GUEST_SECRET: "${GUEST_SECRET:-}"
       # 可选：让容器以非 root 身份运行（默认 root，兼容 NAS 上 root 属主的挂载卷）
       PUID: "${PUID:-0}"
       PGID: "${PGID:-0}"

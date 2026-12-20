@@ -44,6 +44,8 @@ COPY web-tv/index.html ./web/tv/index.html
 COPY web-tv/assets/app.css ./web/tv/assets/app.css
 COPY web-tv/assets/app.js ./web/tv/assets/app.js
 COPY web-tv/assets/qr.js ./web/tv/assets/qr.js
+COPY web-tv/assets/lyric.js ./web/tv/assets/lyric.js
+COPY web-tv/assets/vocal.js ./web/tv/assets/vocal.js
 
 RUN apk add --no-cache ffmpeg su-exec \
  && mkdir -p /music /data /mv

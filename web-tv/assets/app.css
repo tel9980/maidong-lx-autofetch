@@ -103,6 +103,9 @@
   #lyricHomeInner { width: 100%; text-align: center; transition: transform .35s; padding: 0 16px; }
   .lrc-line { font-size: 17px; color: rgba(255,255,255,.45); line-height: 1.9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .lrc-line.active { color: var(--orange); font-size: 20px; font-weight: 700; }
+  /* 逐字歌词：当前行内逐字高亮（QRC/YRC 按字时间，LRC 按字数均分近似） */
+  .lrc-line.karaoke .sung { color: var(--accent); text-shadow: 0 0 8px rgba(39,204,164,.45); }
+  .lrc-line.karaoke.active .sung { color: #fff; text-shadow: 0 0 10px rgba(255,227,99,.6); }
 
   /* 首页卡片（原版 webp 背景） */
   .card {

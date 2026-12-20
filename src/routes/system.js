@@ -15,9 +15,40 @@ function createSystemRoutes(ctx) {
     sseClients,
   } = ctx;
 
+  /**
+   * 客人限时邀请：仅管理员令牌可签发；生成 HMAC 短期 token，手机端访问 /m?token= 自动种 guest cookie。
+   * 客人只能搜索/点歌（白名单见 src/auth.js），敏感管理接口始终要求管理员令牌。
+   */
+  function handleGuestInvite(req, res, url) {
+    if (url.pathname !== '/api/v1/guest/invite') return false;
+    if (req.method === 'POST') {
+      if (!ACCESS_TOKEN) { sendJson(res, 503, { ok: false, error: '必须先设置 ACCESS_TOKEN 才能生成客人邀请' }); return true; }
+      if (auth.suppliedToken(req, url, { preferQuery: false }) !== ACCESS_TOKEN) {
+        sendJson(res, 401, { ok: false, error: 'unauthorized' }); return true;
+      }
+      let minutes = Number(new URLSearchParams(url.search).get('minutes') || auth.GUEST_DEFAULT_MINUTES);
+      if (!Number.isFinite(minutes)) minutes = auth.GUEST_DEFAULT_MINUTES;
+      minutes = Math.min(auth.GUEST_MAX_MINUTES, Math.max(auth.GUEST_MIN_MINUTES, Math.round(minutes)));
+      const expiry = Date.now() + minutes * 60_000;
+      const token = auth.signGuestToken(expiry);
+      const inviteUrl = `${url.protocol}//${url.host}/m?token=${encodeURIComponent(token)}`;
+      sendJson(res, 200, { ok: true, token, url: inviteUrl, expiresAt: expiry, minutes });
+      return true;
+    }
+    if (req.method === 'GET') {
+      const token = url.searchParams.get('token') || '';
+      if (!auth.verifyGuestToken(token)) { sendJson(res, 401, { ok: false, error: 'invalid or expired invite' }); return true; }
+      sendJson(res, 200, { ok: true, expiresAt: auth.guestExpiry(token), remainingMs: Math.max(0, auth.guestExpiry(token) - Date.now()) });
+      return true;
+    }
+    return false;
+  }
+
   return async function handleSystem(req, res, url) {
     const p = url.pathname;
     const q = url.searchParams;
+
+    if (handleGuestInvite(req, res, url)) return true;
 
     // ----- 健康 -----
     if (p === '/api/v1/health/ready' && req.method === 'GET') {

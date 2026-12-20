@@ -28,7 +28,7 @@ async function apiCached(p) {
 }
 const esc = (v) => String(v || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-let currentSong = null, lyricLines = [], vocalOn = true;
+let currentSong = null, lyricLines = [], vocalOn = true, lyricCurTime = 0;
 let subPage = null, subTitle = '';
 let liveChannels = [], liveGroups = [], liveMeta = {};
 let liveGroup = '全部', liveKeyword = '', livePage = 1, livePlaying = null;
@@ -528,6 +528,7 @@ async function playNext() {
 }
 function stopPlayback(msg) {
   currentSong = null;
+  lyricLines = []; lyricCurTime = 0;
   $('#audio').pause(); $('#audio').removeAttribute('src');
   const v = $('#video');
   v.pause(); destroyHls(); v.removeAttribute('src'); v.load(); v.style.display = 'none';
@@ -577,36 +578,67 @@ async function refreshQueue() {
 }
 
 // ---------- 歌词 ----------
+/**
+ * 逐字歌词渲染：服务端只返回原始 LRC 文本，前端用 lyric.js 解析为逐字时间轴。
+ * 有 QRC/YRC 标签时按字精确高亮；普通 LRC 按行内字数均分时间做近似扫描（不伪造逐字源数据）。
+ */
 async function loadLyric(songId) {
   lyricLines = [];
   $('#lyricHomeInner').innerHTML = ''; $('#subLyricInner').innerHTML = '';
   try {
     const { lyric } = await api(`/api/v1/lyric?songId=${encodeURIComponent(songId)}`);
-    lyricLines = lyric.split(/\r?\n/).map((line) => {
-      const m = line.match(/^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)$/);
-      return m ? { t: (+m[1]) * 60 + (+m[2]) + (+((m[3] || '0').padEnd(3, '0')) / 1000), text: m[4].trim() } : null;
-    }).filter(Boolean);
-    const html = lyricLines.map((l, i) => `<div class="lrc-line" data-i="${i}">${esc(l.text || ' ')}</div>`).join('');
+    const parsed = (window.LyricParser && window.LyricParser.parseLyrics)
+      ? window.LyricParser.parseLyrics(lyric)
+      : (() => { // lyric.js 未加载时的兜底：退化成原逐行逻辑
+        const lines = lyric.split(/\r?\n/).map((line) => {
+          const m = line.match(/^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)$/);
+          return m ? { t: (+m[1]) * 60 + (+m[2]) + (+((m[3] || '0').padEnd(3, '0')) / 1000), text: m[4].trim() } : null;
+        }).filter(Boolean);
+        return { lines: lines.map((l) => ({ ...l, end: l.t, words: Array.from(l.text).map((c) => ({ t: l.t, end: l.t, text: c })) })), hasWordTimings: false };
+      })();
+    lyricLines = parsed.lines;
+    lyricCurTime = 0; // 切歌后重置，避免沿用上一首的时间轴
+    $('#lyricHomeInner')._activeEl = null; $('#subLyricInner')._activeEl = null;
+    const html = lyricLines.map((l, i) => `<div class="lrc-line${parsed.hasWordTimings ? ' karaoke' : ''}" data-i="${i}">${esc(l.text || ' ')}</div>`).join('');
     $('#lyricHomeInner').innerHTML = html;
     $('#subLyricInner').innerHTML = html;
   } catch (_) {}
 }
+/** 给一行渲染逐字进度：已唱到的字用高亮色，未到的字保持暗色。 */
+function paintKaraokeLine(lineEl, words, cur) {
+  if (!words || !words.length) return;
+  let html = '';
+  for (const w of words) {
+    const sung = w.t <= cur;
+    html += sung ? `<span class="sung">${esc(w.text)}</span>` : esc(w.text);
+  }
+  if (lineEl._lastHtml !== html) { lineEl.innerHTML = html; lineEl._lastHtml = html; }
+}
 const audio = $('#audio');
+// 逐字歌词每帧重绘：timeupdate 在电视浏览器可低至 4Hz，用 rAF 把扫描线画顺滑。
+function paintLyrics() {
+  if (lyricLines.length) {
+    const cur = lyricCurTime + 0.2;
+    let idx = -1;
+    for (let i = 0; i < lyricLines.length; i++) if (lyricLines[i].t <= cur) idx = i;
+    [['#lyricHomeInner', '#lyricsHome'], ['#subLyricInner', '#subLyrics']].forEach(([innerSel, boxSel]) => {
+      const inner = $(innerSel); if (!inner) return;
+      const el = inner.querySelector(`.lrc-line[data-i="${idx}"]`);
+      if (el && el !== inner._activeEl) {
+        inner.querySelectorAll('.lrc-line').forEach((x) => x.classList.remove('active'));
+        el.classList.add('active');
+        inner._activeEl = el;
+        const offset = el.offsetTop - $(boxSel).clientHeight / 2 + el.clientHeight / 2;
+        inner.style.transform = `translateY(${-Math.max(offset, 0)}px)`;
+      }
+      if (el && el.classList.contains('karaoke') && lyricLines[idx]) paintKaraokeLine(el, lyricLines[idx].words, cur);
+    });
+  }
+  requestAnimationFrame(paintLyrics);
+}
+requestAnimationFrame(paintLyrics);
 audio.addEventListener('timeupdate', () => {
-  if (!lyricLines.length) return;
-  const cur = audio.currentTime + 0.2;
-  let idx = -1;
-  for (let i = 0; i < lyricLines.length; i++) if (lyricLines[i].t <= cur) idx = i;
-  [['#lyricHomeInner', '#lyricsHome'], ['#subLyricInner', '#subLyrics']].forEach(([innerSel, boxSel]) => {
-    const inner = $(innerSel), box = $(boxSel);
-    inner.querySelectorAll('.lrc-line').forEach((el) => el.classList.remove('active'));
-    const el = inner.querySelector(`.lrc-line[data-i="${idx}"]`);
-    if (el) {
-      el.classList.add('active');
-      const offset = el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
-      inner.style.transform = `translateY(${-Math.max(offset, 0)}px)`;
-    }
-  });
+  lyricCurTime = audio.currentTime;
   drawViz();
 });
 audio.addEventListener('ended', songEnded);
@@ -646,15 +678,64 @@ $('#btnPause').addEventListener('click', () => {
 });
 $('#btnNext').addEventListener('click', songEnded);
 $('#btnReplay').addEventListener('click', () => {
-  if (currentSong) { const m = activeMedia(); m.currentTime = 0; m.play(); toast('重唱当前歌曲'); }
+  if (currentSong) { const m = activeMedia(); m.currentTime = 0; lyricCurTime = 0; m.play(); toast('重唱当前歌曲'); }
 });
+// ---------- 原唱 / 伴奏即时切换（WebAudio 中置消除，零预处理） ----------
+/**
+ * 原理：人声通常居中 panning，L=A_L+V、R=A_R+V，L-R 抵消人声 A_L-A_R。
+ * 用 ChannelSplitter + 4 个 GainNode + ChannelMerger 搭增益矩阵，切换时只改 gain。
+ * 仅对同源 <audio> 生效（MV 是 HLS/独立音轨，中置消除无意义，明确拒绝）。
+ */
+let vocalGraph = null; // { element, ctx, source, gains, master }
+function ensureVocalGraph(el) {
+  if (vocalGraph && vocalGraph.element === el && vocalGraph.ctx.state !== 'closed') return vocalGraph;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  try {
+    const ctx = new Ctx();
+    const source = ctx.createMediaElementSource(el);
+    // 单声道音轨上混为立体声，保证 splitter 两路都有信号
+    if ('channelCountMode' in source) { source.channelCountMode = 'explicit'; source.channelCount = 2; source.channelInterpretation = 'speakers'; }
+    const splitter = ctx.createChannelSplitter(2);
+    const merger = ctx.createChannelMerger(2);
+    const master = ctx.createGain();
+    master.gain.value = Number($('#volSlider').value) / 100;
+    const g = ({ gLL: ctx.createGain(), gRL: ctx.createGain(), gLR: ctx.createGain(), gRR: ctx.createGain() });
+    source.connect(splitter);
+    splitter.connect(g.gLL, 0); g.gLL.connect(merger, 0, 0); // L→左
+    splitter.connect(g.gLR, 0); g.gLR.connect(merger, 0, 1); // L→右
+    splitter.connect(g.gRL, 1); g.gRL.connect(merger, 0, 0); // R→左
+    splitter.connect(g.gRR, 1); g.gRR.connect(merger, 0, 1); // R→右
+    merger.connect(master); master.connect(ctx.destination);
+    vocalGraph = { element: el, ctx, source, gains: g, master };
+    applyVocalMode();
+    return vocalGraph;
+  } catch (_) { return null; }
+}
+function applyVocalMode() {
+  if (!vocalGraph) return;
+  const g = (window.VocalKaraoke && window.VocalKaraoke.vocalGains)
+    ? window.VocalKaraoke.vocalGains(vocalOn)
+    : (vocalOn ? { gLL: 1, gRL: 0, gLR: 0, gRR: 1 } : { gLL: 1, gRL: -1, gLR: 1, gRR: -1 });
+  const now = vocalGraph.ctx.currentTime;
+  ['gLL', 'gRL', 'gLR', 'gRR'].forEach((k) => vocalGraph.gains[k].gain.setTargetAtTime(g[k], now, 0.02));
+}
 $('#btnVocal').addEventListener('click', () => {
+  if ($('#video').style.display === 'block') { toast('MV 为独立音轨，暂不支持伴奏切换'); return; }
+  const graph = ensureVocalGraph(audio);
+  if (!graph) { toast('当前浏览器不支持伴奏切换'); return; }
+  if (graph.ctx.state === 'suspended') graph.ctx.resume().catch(() => {});
   vocalOn = !vocalOn;
   $('#btnVocal').textContent = vocalOn ? '原唱' : '伴唱';
-  toast(vocalOn ? '原唱模式' : '伴唱模式（当前音源为原唱音轨）');
+  applyVocalMode();
+  toast(vocalOn ? '原唱模式' : '伴唱模式（中置消除人声）');
 });
 $('#btnTone').addEventListener('click', () => { $('#mask').classList.add('show'); $('#toneModal').classList.add('show'); });
-$('#volSlider').addEventListener('input', () => { const v = $('#volSlider').value / 100; audio.volume = v; $('#video').volume = v; });
+$('#volSlider').addEventListener('input', () => {
+  const v = $('#volSlider').value / 100;
+  if (vocalGraph) vocalGraph.master.gain.setTargetAtTime(v, vocalGraph.ctx.currentTime, 0.02);
+  audio.volume = v; $('#video').volume = v;
+});
 $('#btnOrder').addEventListener('click', () => { refreshQueue(); $('#mask').classList.add('show'); $('#queueModal').classList.add('show'); });
 $('#mask').addEventListener('click', closeModals);
 document.querySelectorAll('.modal').forEach((m) => m.addEventListener('click', (e) => e.stopPropagation()));
@@ -693,6 +774,22 @@ $('#qrClose').addEventListener('click', closeModals);
   btnExit.addEventListener('click', () => toast('网页端无需退出，直接关闭页面即可'));
   $('#bottombar').appendChild(btnExit);
 })();
+
+// ---------- 客人限时邀请（仅管理员令牌可用） ----------
+$('#btnGuestInvite').addEventListener('click', async () => {
+  const minutes = $('#guestMinutes').value;
+  const result = $('#guestInviteResult');
+  result.textContent = '生成中…';
+  $('#guestInviteQr').innerHTML = '';
+  try {
+    const r = await api(`/api/v1/guest/invite?minutes=${encodeURIComponent(minutes)}`, { method: 'POST' });
+    const expire = new Date(r.expiresAt).toLocaleString('zh-CN', { hour12: false });
+    result.innerHTML = `邀请链接（${esc(String(r.minutes))} 分钟后失效，${esc(expire)}）：<br>${esc(r.url)}`;
+    if (window.QRCodeGen) $('#guestInviteQr').innerHTML = QRCodeGen.svg(r.url, { size: 200 });
+  } catch (e) {
+    result.textContent = '生成失败：' + (e.message || '需要管理员令牌');
+  }
+});
 
 // ---------- 健康状态 ----------
 async function refreshStatus() {

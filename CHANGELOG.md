@@ -8,6 +8,12 @@
 ## [Unreleased]
 
 ### Added
+- `web-tv/assets/lyric.js` + `app.js` 逐字歌词：QRC/YRC 内嵌字级时间戳逐字高亮，普通 LRC 按字数均分近似，rAF 平滑重绘。
+- `web-tv/assets/vocal.js` + `app.js` 原唱/伴奏即时切换：Web Audio 中置人声抵消（L-R），MV 模式自动禁用并提示。
+- **客人限时邀请**：`src/auth.js` 新增 HMAC 签名短期 token（g.<expiry>.<sig>）+ 独立 `md_guest` cookie + 搜索/点歌白名单；
+  `src/routes/system.js` 新增 `POST /api/v1/guest/invite`（仅管理员可签发）与 `GET` 校验查询；
+  电视端扫码弹窗新增时长选择与邀请二维码。敏感管理接口对客人一律 403。
+- `test/guest.test.js`（5 项）、`test/lyric.test.js`（6 项）、`test/vocal.test.js`（2 项）：共 13 个纯函数单测。
 - `src/routes/{live,system,library,queue}.js`：把 30+ 个 `/api/v1/*` 路由从 `server.js` 按域拆出，
   依赖经 `apiCtx` 显式注入。
 - `test/routes.test.js`：7 个路由级单测（匹配、参数钳制、prefs 冲突、鉴权拒绝、404 兜底）。
