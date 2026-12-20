@@ -553,6 +553,30 @@ function readBody(req, limit = 8 * 1024 * 1024) {
   });
 }
 
+// 一次性登录页：通过 POST 提交 token 换 cookie，避免 token 出现在 URL / 浏览器历史 / 代理日志 / Referer
+function loginHtml(error = '') {
+  const msg = error ? `<p class="err">${error}</p>` : '';
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>麦动 KTV 登录</title>
+<style>
+  body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#12141a;color:#e8eaf0;
+       display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+  .card{background:#1d2029;border:1px solid #2d3240;border-radius:12px;padding:32px;width:min(92vw,360px)}
+  h1{font-size:20px;margin:0 0 8px} p{color:#9aa3b5;font-size:13px;margin:0 0 20px}
+  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #3a4050;
+        background:#10121a;color:#e8eaf0;font-size:14px;margin-bottom:14px}
+  button{width:100%;padding:10px;border:0;border-radius:8px;background:#4f8cff;color:#fff;font-size:14px;cursor:pointer}
+  .err{color:#ff8080;margin:0 0 12px}
+</style></head><body><div class="card">
+<h1>麦动 KTV</h1><p>输入访问令牌后自动进入电视端，令牌只写入 HttpOnly cookie。</p>
+${msg}
+<form method="post" action="/login">
+  <input type="password" name="token" placeholder="访问令牌" autocomplete="current-password" required autofocus>
+  <button type="submit">登录</button>
+</form></div></body></html>`;
+}
+
 /** 把读流接到响应：读流出错只结束当前连接，不抛出未捕获异常；客户端断开时销毁读流释放 fd。 */
 function pipeStreamToRes(stream, res) {
   stream.on('error', (e) => {
@@ -1705,6 +1729,39 @@ const server = http.createServer((req, res) => {
     res.writeHead(400); res.end(); return;
   }
 
+  // 一次性登录页：POST token 换 cookie。必须在下面的鉴权块之前处理，否则未登录时会被 401 挡住。
+  // 浏览器地址栏只有干净的 /login，token 不进历史 / 代理日志 / Referer。
+  if (ACCESS_TOKEN && url.pathname === '/login') {
+    const isSecure = /^https$/i.test(String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()) ||
+      !!(req.socket && req.socket.encrypted);
+    const cookieValue = `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(loginHtml());
+      return;
+    }
+    if (req.method === 'POST') {
+      Promise.resolve(readBody(req, 4096)).then((buf) => {
+        const supplied = new URLSearchParams(buf.toString()).get('token') || '';
+        if (supplied !== ACCESS_TOKEN) {
+          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(loginHtml('令牌不正确，请重试'));
+          return;
+        }
+        res.writeHead(302, {
+          'Location': '/tv',
+          'Set-Cookie': cookieValue,
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+      }).catch(() => {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('bad request');
+      });
+      return;
+    }
+  }
+
   // 慢请求日志：超过 SLOW_LOG_MS（默认 2000ms）才打一行，方便发现卡顿来源
   const reqStart = Date.now();
   metrics.requests++;
@@ -1734,9 +1791,22 @@ const server = http.createServer((req, res) => {
     const isSecureRequest = /^https$/i.test(String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()) ||
       (req.socket && req.socket.encrypted);
     const supplied = qToken || req.headers['x-access-token'] || cookieToken;
-    // 首次带 ?token= 进入后写 cookie，后续 CSS/JS/音频等子请求自动带上，不用每个 URL 拼 token
+    const cookieValue = `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${isSecureRequest ? '; Secure' : ''}`;
+    // 兼容旧用法：带 ?token= 进入后写 cookie。页面入口再 302 到去掉 token 的干净 URL，
+    // 避免 token 留在地址栏 / 历史 / Referer；API / 流等请求保持原样，不打断客户端调用。
     if (qToken && qToken === ACCESS_TOKEN) {
-      res.setHeader('Set-Cookie', `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${isSecureRequest ? '; Secure' : ''}`);
+      if (['/', '/tv', '/m'].includes(url.pathname)) {
+        const clean = new URL(url.toString());
+        clean.searchParams.delete('token');
+        res.writeHead(302, {
+          'Location': clean.pathname + (clean.search || ''),
+          'Set-Cookie': cookieValue,
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+      res.setHeader('Set-Cookie', cookieValue);
     }
     if (!local && supplied !== ACCESS_TOKEN) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1810,7 +1880,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[maidong-ktv-server] v${VERSION} listening on http://0.0.0.0:${PORT}`);
   console.log(`  电视端: http://<NAS_IP>:${PORT}/tv   手机端: http://<NAS_IP>:${PORT}/m`);
   console.log(`  曲库卷: ${MUSIC_DIR}   数据卷: ${DATA_DIR}`);
-  if (ACCESS_TOKEN) console.log(`  访问鉴权: 已开启（?token= 或 X-Access-Token）`);
+  if (ACCESS_TOKEN) console.log(`  访问鉴权: 已开启（推荐打开 /login 用表单登录；?token= 与 X-Access-Token 仍兼容）`);
   console.log(`  直播签名密钥: 已配置（请勿使用默认占位值）`);
 });
 

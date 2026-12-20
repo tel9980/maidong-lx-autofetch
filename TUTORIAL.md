@@ -182,11 +182,16 @@
 
 ### 开启访问鉴权（放公网 / 共享网络时必做）
 
-在 `.env` 设置 `ACCESS_TOKEN` 后，电视 / 手机 / API / 流都要在 URL 带 `?token=` 或请求头带 `X-Access-Token`。
+在 `.env` 设置 `ACCESS_TOKEN` 后，电视 / 手机 / API / 流都要鉴权。
 
-电视端用法：用 `http://NAS_IP:8080/tv?token=你的token` 打开**一次**，页面会把 token 记到 localStorage 并种下 cookie，之后播放 / 换台 / API / 子资源自动带上，不用每次输。
+**推荐登录方式**：浏览器打开 `http://主机IP:8080/login`，在表单里输入 token。服务端只回写 HttpOnly
+cookie 并自动跳到电视端，token 不进地址栏、浏览器历史或代理日志（登录页与跳转都带
+`Cache-Control: no-store`）。
 
-> ⚠️ 带 token 的 URL 会留在浏览器历史和代理日志里，不要在共享电脑上直接粘，用完清历史。局域网使用默认不用开。
+旧的 `?token=` 用法仍兼容，但校验通过后会 302 到去掉 token 的干净 URL，避免 token 长期留在地址栏；
+API 客户端仍可用 `X-Access-Token` 请求头。
+
+> ⚠️ 局域网使用默认不用开鉴权。开了之后不要在共享电脑上直接粘带 token 的 URL。
 
 ### 限制本地缓存（小主机只当缓存用）
 
@@ -212,6 +217,7 @@
 |---|---|
 | 查主机 IP | `hostname -I` |
 | 看服务健康 | 浏览器开 `http://主机IP:8080/api/v1/health` |
+| 登录（开启鉴权后） | 浏览器开 `http://主机IP:8080/login`，表单输入 token |
 | 看就绪状态 | `http://主机IP:8080/api/v1/health/ready`（503 = 未就绪） |
 | 看直播频道表 | `http://主机IP:8080/api/v1/live/channels` |
 | 强制刷新直播源 | POST `http://主机IP:8080/api/v1/live/refresh` |
@@ -245,6 +251,6 @@
 1. `LIVE_PROXY_SECRET` 必须随机生成，别用默认值；它是直播反代签名密钥。
 2. 服务默认监听 8080，**不要把裸服务直接暴露到公网**。要异地访问，用反向代理加 HTTPS，并开启 `ACCESS_TOKEN`。
 3. `cloud189-config/` 是云盘凭证，**不要提交、不要外传**。
-4. 带 `?token=` 的 URL 会进浏览器历史和代理日志，用完记得清理。
+4. 优先用 `/login` 表单登录，别在地址栏直接粘 `?token=`；旧用法虽兼容，但仍有短暂暴露风险。
 
 > 更多配置项与原理说明见 [README.md](README.md)；优化建议见 [OPTIMIZATION.md](OPTIMIZATION.md)。

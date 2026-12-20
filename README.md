@@ -203,9 +203,11 @@ docker compose up -d
 - **直播**：频道列表支持按名称/分组实时筛选（输入防抖，不丢遥控器焦点）；播放失败自动在当前列表顺延换台（最多 3 次）。
 - **音源自拉**：拉取/校验失败后指数退避快速重试（30s→1m→2m→4m，`LX_RETRY_MAX` 控制，默认 4 次），
   不再死等 24 小时定时刷新；成功后计数归零。
-- **访问鉴权（可选）**：设置 `ACCESS_TOKEN` 后，电视/手机/API/流都要在 URL 带 `?token=` 或请求头带
-  `X-Access-Token`；本地回环与 UDP 发现不受影响。默认关闭，局域网不必开。
-- **上游更新检查**：`sh check-upstream.sh` 一键对比锁定的上游 commit 与最新 commit，提示是否该升级。
+- **访问鉴权（可选）**：设置 `ACCESS_TOKEN` 后，电视/手机/API/流都要鉴权。浏览器打开 `/login`
+  表单提交 token（服务端只回写 HttpOnly cookie，token 不进地址栏），API 客户端用 `X-Access-Token` 头；
+  本地回环与 UDP 发现不受影响。默认关闭，局域网不必开。公网部署请先读 `SECURITY.md`。
+- **上游更新检查**：`sh check-upstream.sh` 对比锁定的上游 commit 与最新；`./upgrade-upstream.sh`
+  预览补丁冲突并可选升级（详见 `CONTRIBUTING.md`）。
 - **天翼云盘同步**：独立 `cloud189-sync` 容器把云盘增量拉进共享卷（详见下方「天翼云盘」一节）。
 - **稳定性/效率（v1.4.1）**：
   - 全局下载并发预算 `DOWNLOAD_BUDGET`（默认 8）：缓存自动下载、边下边存代理、批量下载共用，防把 NAS 和上游打满；
@@ -269,8 +271,10 @@ docker compose up -d
 | `CACHE_MAX_GB` | 本地缓存上限（GB，歌曲 + MV 合计），超出按最久未使用淘汰本地文件；`0` 关闭 | `0`（compose 默认 `20`） |
 | `SYNC_RESPECT_EVICTED` | 云盘同步跳过被 LRU 淘汰过的文件（读 `data/evicted.json`）；`0` 关闭 | `1` |
 
-电视端用法：开启鉴权后，用 `http://NAS_IP:8080/tv?token=你的token` 打开一次，页面会把 token
-记到 localStorage 并种下 cookie，之后播放/换台/API/子资源自动带上，不用每次输。
+**推荐用法**：开启鉴权后，浏览器打开 `http://NAS_IP:8080/login`，在表单里输入 token 登录。服务端只回写
+HttpOnly cookie 并自动进入电视端，token 不进地址栏、浏览器历史或代理日志（登录页与跳转均带
+`Cache-Control: no-store`）。旧的 `?token=` 用法仍兼容，但校验通过后会 302 到去掉 token 的干净 URL；
+API 客户端继续用 `X-Access-Token` 请求头即可。
 
 ### cloud189-sync 环境变量
 

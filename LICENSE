@@ -1,0 +1,64 @@
+# 授权说明（License）
+
+本项目由**来源不同的两部分**组成，授权状态不同，请分别看待。
+
+## 1. 本仓库原创部分 —— MIT License
+
+以下文件中由本仓库新增或改写的内容，采用 MIT License 授权：
+
+- 部署脚本与配置：`Dockerfile`、`docker-compose.yml`、`setup.sh`、`check-upstream.sh`、
+  `docker-entrypoint.sh`、`lx-refresh.sh`
+- 本仓库新增模块：`src/live-source.js`、`src/lx-autofetch.js`、`src/server-utils.js`、
+  `src/dl-budget.js`、`src/cache.js`、`src/url-safety.js`、`src/queue.js`、
+  `src/cache-lru.js`、`src/evicted.js`
+- 文档：`README.md`、`TUTORIAL.md`、`OPTIMIZATION.md`、`CHANGELOG.md`、`CONTRIBUTING.md`
+- 电视端补丁：`web-tv/`
+- 云盘同步容器：`cloud189-sync/`
+- 安卓 TV 外壳：`android-tv/`
+- 测试：`test/`
+
+MIT License
+
+Copyright (c) 2026 maidong-lx-autofetch contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## 2. 上游代码 —— 授权状态不明
+
+本仓库的 `server.js`、`src/` 下部分模块、`web/m/`、`web/tv/` 中的 `hls.min.js`
+等文件来自上游项目：
+
+- 上游：<https://github.com/Mrtangji/maidong-ktv>
+- 锁定 commit：`3c7b4c8537494d235616ebd07e642c3804b6514e`
+
+经核对，**该上游仓库未声明任何开源许可证**：没有 `LICENSE` 文件，`package.json`
+中也没有 `license` 字段。因此：
+
+- 本仓库**不对上述上游代码主张 MIT 或其他授权**，也不声称其采用 MIT；
+- 上游代码的权利归上游作者所有；
+- 如需商用、对外分发或作为服务提供，请先联系上游作者确认授权。
+
+## 3. 第三方组件
+
+镜像内还包含构建期拉取的上游运行时依赖与第三方前端库（如 `hls.js`、`qr.js` 等），
+其授权遵循各自项目的许可证，与本仓库的 MIT 声明无关。
+
+---
+
+> 本声明只说明授权事实，不构成法律意见。有合规要求时请咨询法务。

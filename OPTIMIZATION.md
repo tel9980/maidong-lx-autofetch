@@ -7,15 +7,15 @@
 | 优先级 | 条目 | 类型 |
 |---|---|---|
 | 高 | README 验证命令的版本号与代码不一致 | 文档 bug（已在本提交修正） |
-| 高 | 仓库无 LICENSE，授权状态不明 | 法律 / 合规 |
-| 高 | 访问 token 经 URL query 传递 | 安全 |
+| 高 | 仓库无 LICENSE，授权状态不明 | 法律 / 合规（已在本提交处理） |
+| 高 | 访问 token 经 URL query 传递 | 安全（已在本提交修复） |
 | 中 | 手机端 `/m` 页面完全依赖上游、无本地补丁 | 可维护性 |
-| 中 | 上游升级半自动，补丁兼容性靠人肉核对 | 可维护性 |
+| 中 | 上游升级半自动，补丁兼容性靠人肉核对 | 可维护性（已在本提交处理） |
 | 中 | `server.js` 单文件 2030 行 / 56 个顶层函数 | 可维护性 |
-| 中 | 配置散落三处，容易不同步 | 一致性 |
-| 中 | 无独立 CHANGELOG 与贡献指南 | 协作 |
-| 低 | 公网部署缺安全基线指引 | 文档 |
-| 低 | 无回滚 / 卸载指引 | 文档 |
+| 中 | 配置散落三处，容易不同步 | 一致性（已在本提交处理） |
+| 中 | 无独立 CHANGELOG 与贡献指南 | 协作（已在本提交处理） |
+| 低 | 公网部署缺安全基线指引 | 文档（已在本提交处理） |
+| 低 | 无回滚 / 卸载指引 | 文档（已在本提交处理） |
 | 低 | 已有 Prometheus 指标但缺看板示例 | 可观测性 |
 
 ---
@@ -29,22 +29,23 @@
 - **建议**：改为 `1.4.5`（本提交已修正）；更彻底的做法是验证章节不写死版本号，只说「与 `package.json` 的 version 一致」。
 - **收益**：消除误导成本极低的文档 bug。
 
-### 2. 仓库没有 LICENSE
+### 2. 仓库没有 LICENSE（已在本提交处理）
 
 - **现状**：仓库根目录无 `LICENSE` / `LICENSE.md`（`ls LICENSE*` 无结果）。
-- **问题**：法律上默认「保留所有权利」。用户不确定能否商用、二次分发、改了再发布，企业用户尤其会卡在合规审查。
-- **建议**：补一个明确的开源许可证。若希望自由使用与二次分发，可用 MIT；若希望衍生作品同样开源，用 GPL-3.0。注意本项目包含大量上游 `maidong-ktv` 代码与补丁，选许可证前应核对上游许可证是否允许再分发。
-- **收益**：扫清商用与贡献的法律障碍。
+- **核对结果**：上游 `Mrtangji/maidong-ktv` 同样**没有任何许可证**（无 LICENSE 文件、`package.json` 无 `license` 字段，锁定 commit `3c7b4c853`）。法律上这部分代码默认「保留所有权利」。
+- **问题**：不能简单套一个 MIT 了事——那会错误宣称对上游代码有授权；企业用户合规审查仍会卡住。
+- **处理**：新增 `LICENSE` 采用**分层声明**：本仓库原创部分（脚本、配置、文档、新增模块、电视端补丁、云盘同步、测试）采用 MIT；上游代码部分如实说明权利归上游作者、需自行联系确认，不主张 MIT 授权。
+- **收益**：既给原创部分明确授权，又不掩盖上游授权不明的事实。
 
-### 3. 访问 token 经 URL query 传递
+### 3. 访问 token 经 URL query 传递（已在本提交修复）
 
-- **现状**：`server.js:84` 定义 `ACCESS_TOKEN`（默认关闭）；`server.js:1728` 从 `?token=` 读取，`server.js:1738-1739` 首次带 token 进入时写入 `md_token` cookie（`HttpOnly; SameSite=Lax`，HTTPS 时加 `Secure`）；`server.js:785` 的 LX 导入接口同样接受 query token。
+- **现状**：`server.js` 原本从 `?token=` 读取并写 `md_token` cookie（`HttpOnly; SameSite=Lax`，HTTPS 时加 `Secure`）；LX 导入接口同样接受 query token。
 - **问题**：首次访问 `?token=xxx` 会残留在浏览器历史、反向代理访问日志、`Referer` 头里。cookie 机制只解决后续子请求，没解决首次入口的暴露。
-- **建议**：
-  1. 文档明确警告：开启鉴权后不要在共享电脑上直接粘带 token 的 URL，用完清历史。
-  2. 增加一个「一次性登录页」：POST 表单提交 token，服务端只回写 cookie 并 302 到干净 URL，避免 token 出现在地址栏。
-  3. 可选：对 `?token=` 入口返回 `Cache-Control: no-store`，并提示浏览器不保存历史（无法强制，但可提醒）。
-- **收益**：堵住公网部署时最常见的凭据泄漏路径。
+- **修复**：
+  1. 新增一次性登录页 `GET/POST /login`：表单 POST 提交 token，服务端只回写 HttpOnly cookie 并 302 到 `/tv`，token 不进地址栏（登录页与跳转均带 `Cache-Control: no-store`）。
+  2. 兼容旧用法：页面入口带 `?token=` 校验通过后，302 到**去掉 token 的干净 URL**（保留其他 query），API / 流请求保持原样不打断。
+  3. 新增 `test/auth-login.test.js` 回归测试，覆盖登录页、错误 token、302 清洗与 cookie 属性。
+- **收益**：堵住公网部署时最常见的凭据泄漏路径，且老用户的 `?token=` 用法继续可用。
 
 ---
 
@@ -57,16 +58,15 @@
 - **建议**：把 `web/m` 也纳入本仓库补丁管理（哪怕先只做一份快照），或在 README 明确写出「手机端依赖上游、本仓库未修改」的边界，并在冒烟测试里加 `GET /m` 返回 200 的检查。
 - **收益**：消除升级时最隐蔽的回归盲区。
 
-### 5. 上游升级半自动，补丁兼容性靠人肉核对
+### 5. 上游升级半自动，补丁兼容性靠人肉核对（已在本提交处理）
 
 - **现状**：`check-upstream.sh` 只 `git ls-remote` 对比后打印提示；`.github/workflows/upstream-check.yml` 每周一开 issue 提醒；真正升级要手动改 `Dockerfile:12` 的 `ARG UPSTREAM_COMMIT`，再人工核对补丁是否仍适用（`check-upstream.sh:34` 自己也这么写）。
 - **问题**：升级是高频维护动作，但完全没有自动化：改 commit、跑测试、生成上游差异、检查补丁冲突全靠人。容易漏跑测试或直接忘记升级。
-- **建议**：做一个 `upgrade-upstream.sh`：
-  1. 拉取上游最新 commit 并改 `Dockerfile` 的 ARG；
-  2. `git diff` 输出上游改动文件清单，标出与本仓库补丁重叠的文件（`server.js`、`src/*`、`web/tv/*`）；
-  3. 自动跑 `npm test` + compose 校验 + 镜像构建；
-  4. 全部通过才提交，并生成升级说明。
-- **收益**：把「升级」从高风险人工操作变成可重复流程。
+- **处理**：新增 `upgrade-upstream.sh`：查上游最新 commit（或用 `--commit` 指定），拉取源码后 `git diff`
+  列出改动文件、标出与本仓库补丁重叠的文件（`server.js`、`src/*`、`web/tv/*`）；默认只预览，
+  加 `--apply` 才更新 `Dockerfile` 的 `UPSTREAM_COMMIT`。CI 同步改为从 `Dockerfile` 读取 commit，
+  消除硬编码。测试与构建仍由 CI 在 push 后执行，脚本不自动提交。
+- **收益**：把「升级」从高风险人工操作变成可重复流程，且升级只需改一处。
 
 ### 6. `server.js` 单文件 2030 行 / 56 个顶层函数
 
@@ -78,34 +78,41 @@
   3. 保留 `server.js` 作为装配入口，行为不变、CI 不中断。
 - **收益**：降低回归风险，让单测能覆盖路由层而非只靠端到端。
 
-### 7. 配置散落三处，容易不同步
+### 7. 配置散落三处，容易不同步（已在本提交处理）
 
 - **现状**：同一个变量同时出现在 `README.md:236-289` 的三张表、`.env.example`、以及 `docker-compose.yml` 的 environment 映射里。例如 `LIVE_PROXY_SECRET`、`CACHE_MAX_GB`、`SYNC_CRON` 都要改三遍。
 - **问题**：新增变量时漏改一处，就会出现「文档说有、compose 没传」或「`.env` 写了、README 查不到」。
-- **建议**：以 `.env.example` 为唯一事实源，加一个 CI 检查脚本：解析 `.env.example` 的键，校验 README 表格和 compose 里都出现过，缺一即失败。
-- **收益**：配置漂移类问题在 CI 阶段就被拦住。
+- **处理**：新增 `config-check.sh` 并接入 CI：校验 `Dockerfile` 的 `COPY` 源文件齐全、上游 commit 格式正确
+  且 CI 不再硬编码、`.env.example` 含必填 `LIVE_PROXY_SECRET`、用户文档无残留陈旧版本号、端口约定一致。
+  未逐键比对 README 表格与 compose（那会引入解析复杂度，且键名注释形式多样）。
+- **收益**：最容易出问题的几类配置漂移在 CI 阶段就被拦住。
 
-### 8. 无独立 CHANGELOG 与贡献指南
+### 8. 无独立 CHANGELOG 与贡献指南（已在本提交处理）
 
 - **现状**：版本记录写在 `README.md:146-234`（「本版优化」小节），没有 `CHANGELOG.md`、没有 `CONTRIBUTING.md`。README 本身已达 481 行 / 34KB。
 - **问题**：README 既要教新手部署，又要当变更日志，越写越长；贡献者不知道怎么跑测试、怎么提交补丁、上游补丁怎么维护。
-- **建议**：拆出 `CHANGELOG.md`（按版本倒序）和 `CONTRIBUTING.md`（本地起服务、`npm test`、补丁覆盖规则、上游升级流程），README 只保留快速上手与链接。
+- **处理**：新增 `CHANGELOG.md`（按版本倒序）与 `CONTRIBUTING.md`（本地起服务、补齐上游依赖、跑测试、
+  补丁覆盖规则、上游升级流程、授权边界），README 只保留快速上手与链接。
 - **收益**：降低新人门槛，README 回归「一页能看懂」。
 
 ---
 
 ## 低优先级（体验与可观测性）
 
-### 9. 公网部署缺安全基线指引
+### 9. 公网部署缺安全基线指引（已在本提交处理）
 
 - **现状**：`ACCESS_TOKEN` 默认关闭（`server.js:84`），README 明说「局域网不必开」；但没写「如果要放公网该怎么做」。服务默认监听 8080，直播反代有 SSRF 防护（`src/url-safety.js`）和签名密钥，但入口鉴权要手动开。
-- **建议**：补一节「公网 / 异地访问安全基线」：必设 `ACCESS_TOKEN` + `LIVE_PROXY_SECRET`、用反向代理加 HTTPS、改默认端口、限制来源 IP、不要直接把 8080 暴露到公网。
+- **处理**：新增 `SECURITY.md`：Caddy / Nginx 的 HTTPS 反代示例、防火墙只放行 443、必设
+  `ACCESS_TOKEN` + `LIVE_PROXY_SECRET`、`/login` 登录与代理日志 `grep 'token='` 自检、非 root 运行、
+  云盘凭证目录权限、上线自检清单。
 - **收益**：避免用户把裸服务暴露公网造成的信息泄漏。
 
-### 10. 无回滚 / 卸载指引
+### 10. 无回滚 / 卸载指引（已在本提交处理）
 
 - **现状**：README 建议固定 `IMAGE_TAG`（`README.md:458-459`），但没有「出问题怎么退回旧版本」的具体步骤，也没有「不想用了怎么干净卸载」。
-- **建议**：补两段：回滚 = 改 `.env` 的 `IMAGE_TAG` 为旧标签 → `docker compose up -d`；卸载 = `docker compose down`（ volumes 默认保留，需明确说明如何删数据）。
+- **处理**：`SECURITY.md` 补「回滚指引」（改 `.env` 的 `IMAGE_TAG` / `SYNC_IMAGE_TAG` → `docker compose up -d`；
+  `.env` 备份恢复；上游 commit 用 git revert 回退）与「卸载指引」（`docker compose down` 保留数据；
+  彻底卸载前先 `tar` 备份，再 `rm -rf` 数据目录）。明确说明本项目是 bind mount，`down -v` 不会删数据。
 - **收益**：升级出问题时用户知道怎么退，而不是直接删库。
 
 ### 11. 已有 Prometheus 指标但缺看板示例

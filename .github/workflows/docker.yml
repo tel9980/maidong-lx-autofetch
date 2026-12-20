@@ -27,11 +27,17 @@ jobs:
           node --check server.js
           for f in src/*.js web-tv/assets/*.js; do node --check "$f"; done
 
+      - name: 配置一致性检查
+        run: bash config-check.sh
+
       - name: Node 单测（补齐上游依赖模块后跑 node --test）
         run: |
           set -e
+          # 从 Dockerfile 读上游 commit，避免 CI 与镜像构建锁定版本不一致
+          UPSTREAM_COMMIT=$(grep -oE 'UPSTREAM_COMMIT=[0-9a-f]+' Dockerfile | head -1 | cut -d= -f2)
+          echo "using upstream commit: $UPSTREAM_COMMIT"
           git clone --quiet --filter=blob:none --no-checkout https://github.com/Mrtangji/maidong-ktv.git /tmp/upstream
-          git -C /tmp/upstream checkout --quiet 3c7b4c8537494d235616ebd07e642c3804b6514e
+          git -C /tmp/upstream checkout --quiet "$UPSTREAM_COMMIT"
           for f in /tmp/upstream/src/*.js; do
             b=$(basename "$f")
             [ -f "src/$b" ] || cp "$f" "src/$b"

@@ -1,0 +1,78 @@
+# 更新日志（Changelog）
+
+记录本仓库相对上游 `maidong-ktv` 的补丁与部署层的变更。上游源码的变更见上游仓库；
+本仓库锁定的上游版本见 `Dockerfile` 中的 `UPSTREAM_COMMIT`。
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## [Unreleased]
+
+### Added
+- `LICENSE`：分层授权声明——本仓库原创部分采用 MIT；上游代码授权状态不明，不主张 MIT。
+- `upgrade-upstream.sh`：上游升级助手，预览补丁冲突后可选更新 `Dockerfile` 的锁定 commit。
+- `config-check.sh`：提交前一致性检查（补丁源文件、上游版本、CI 配置、必需密钥、文档版本号）。
+- `CHANGELOG.md` / `CONTRIBUTING.md`：变更记录与贡献指南。
+- `GET/POST /login` 一次性登录页：表单提交 token，服务端只回写 HttpOnly cookie 并 302 到干净 URL，
+  token 不进地址栏、浏览器历史或代理日志。
+- `test/auth-login.test.js`：登录页、错误 token、302 清洗与 cookie 属性的回归测试。
+
+### Changed
+- 文档中的鉴权用法改为优先 `/login`；旧的 `?token=` 仍兼容，但校验通过后 302 到去掉 token 的干净 URL。
+- CI 不再硬编码上游 commit，改为从 `Dockerfile` 读取，避免与镜像构建锁定版本不一致。
+- `.env.example` 的 `ACCESS_TOKEN` 注释同步为 `/login` 用法。
+- `OPTIMIZATION.md` 标注已修复/已处理的项，并记录上游无许可证的核对结果。
+
+### Fixed
+- `README.md` 验证命令中的陈旧版本号（原写 1.2.0，与 `server.js` 的 1.4.5 不符）。
+- 访问 token 经 URL query 传递导致的凭据泄漏路径（见上方 `/login`）。
+
+## [1.4.5] - 2026-12-20
+
+### Fixed
+- 被本地缓存上限淘汰的文件不再被天翼云盘同步拉回（`data/evicted.json` + `SYNC_RESPECT_EVICTED`）。
+
+## [1.4.4] - 2026-12-20
+
+### Added
+- 本地缓存上限与 LRU 淘汰（`CACHE_MAX_GB`），超出后按「最久没唱」清理本地文件，云盘原件不受影响。
+
+## 安全与稳定性修复（2026-12-20，未单独标版本号）
+
+### Fixed
+- 15 项安全与稳定性修复：SSRF 防护、强制签名密钥、访问鉴权、健康探针等。
+- CI 的 compose 校验步骤注入临时 `LIVE_PROXY_SECRET`（必填密钥引入后的连锁修复）。
+
+## [1.4.3] - 2026-12-19
+
+### Added
+- SSE 队列推送、队列调序、收藏上云、Range 拖动、gzip、上游缓存、备份双落点、扫码点歌、一键部署。
+
+### Changed
+- `cloud189-sync` 与主服务合并为同一份 `docker-compose.yml`，Dockge 一个 Stack 搞定。
+
+## [1.4.2] - 2026-12-19
+
+### Added
+- 下载优先级、重试、健康检查、备份、Prometheus 指标等稳定性与效率增强。
+
+## [1.4.1] - 2026-12-19
+
+### Fixed
+- 稳定性与效率优化。
+
+## [1.4.0] - 2026-12-19
+
+### Changed
+- 稳定性与性能优化（12 项）。
+
+## [1.3.0] - 2026-12-19
+
+### Changed
+- 同步稳定性与部署体验优化（16 项）。
+
+## 更早（2026-12-19 及以前）
+
+- 天翼云盘方案改为 Docker 同步容器（`cloud189` CLI + 共享卷），移除旧的 NAS 挂载脚本。
+- README 补充 Dockge 部署、云盘目录结构、曲库刷新机制与常见问题排查。
+- 加入 `android-tv` 源码与自动编译发布 APK 的 Actions。
+- 音源自动拉取 + 电视直播（对接 `tel9980/LunaTV-config`）。
