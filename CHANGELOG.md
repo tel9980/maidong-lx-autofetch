@@ -35,6 +35,23 @@
 - `OPTIMIZATION.md` 标注已修复/已处理的项，并记录上游无许可证的核对结果。
 
 ### Fixed
+- 遥控器弹窗返回键语义错乱：`web-tv/assets/app.js` 新增 `mdBack()` 统一入口（弹窗 > 子页），
+  APK `MainActivity.kt` 通过 `mdBridge.onModal()` 同步弹窗状态，返回键优先关弹窗，不再误退出应用。
+- 列表刷新/切页焦点丢失：`app.js` 新增 `withFocusRestore()`，歌曲行用 `songId|title`、直播行用频道 URL
+  作为 `data-fkey`，重建后按身份恢复焦点；可见性判断改用 `getBoundingClientRect` + computed style，
+  覆盖 `position:fixed` 元素。
+- 直播失败态太弱：直播页新增 `#liveStatus` 缓冲/失败提示条，播放时显示「缓冲中」，`playing/canplay` 后清除，
+  自动换台与最终失败分别显示中文提示。
+- 所有 API 请求加 8s 超时（`fetchTimeout` + `AbortController`），NAS 卡住时不再永久停在「加载中」。
+- 回环地址鉴权在 host 网反代下失效：`src/auth.js` 的 `isLoopback()` 对带 `x-forwarded-for` / `x-real-ip` /
+  `forwarded` 头的请求不再豁免（fail-closed），避免反代把公网请求伪装成本机。
+- 同尺寸污染文件永不纠正：`cloud189-sync/sync.py` 新增独立 SHA256 清单，本地文件同尺寸但哈希变化时触发重下，
+  下载内容哈希不符则保留 `.part` 不覆盖正式文件；远端合法换源（尺寸变化）与本地文件缺失时放行新内容，
+  不会被旧哈希卡住。
+- 直播源整批替换无防护：`src/live-source.js` 新增 `looksCorrupt()`，频道数骤降（<旧 60%）或域名集合
+  Jaccard 重合度 <20% 时拒绝替换、保留旧数据且不写缓存；可选 `LIVE_TRUSTED_HOSTS` 白名单。
+- `test/live-source.test.js`（7 项）、`test/auth-module.test.js` 增回环代理头回归测试、
+  `cloud189-sync/test_sync.py` 增哈希与换源回归测试。
 - `README.md` 验证命令中的陈旧版本号（原写 1.2.0，与 `server.js` 的 1.4.5 不符）。
 - 访问 token 经 URL query 传递导致的凭据泄漏路径（见上方 `/login`）。
 
