@@ -39,6 +39,10 @@ const { assertPublicUrl, MAX_REDIRECTS } = require('./src/url-safety');
 const { planEviction } = require('./src/cache-lru');
 const { EvictedStore } = require('./src/evicted');
 const auth = require('./src/auth');
+const { createLiveRoutes } = require('./src/routes/live');
+const { createSystemRoutes } = require('./src/routes/system');
+const { createLibraryRoutes } = require('./src/routes/library');
+const { createQueueRoutes } = require('./src/routes/queue');
 
 // 直播/代下载仅允许公网地址；内网直播源可显式设 LIVE_ALLOW_PRIVATE_HOSTS=true。
 const LIVE_ALLOW_PRIVATE_HOSTS = /^(1|true|yes|on)$/i.test(String(process.env.LIVE_ALLOW_PRIVATE_HOSTS || ''));
@@ -337,12 +341,14 @@ try {
 let prefsTimer = null;
 let prefsDirty = false;
 // 字段级并发控制：客户端带 baseUpdatedAt 时与服务端不一致则 409，让客户端重取再提交。
-let prefsUpdatedAt = (() => {
-  try {
-    const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
-    return raw && typeof raw.updatedAt === 'string' ? raw.updatedAt : '';
-  } catch (_) { return ''; }
-})();
+const prefsState = {
+  updatedAt: (() => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+      return raw && typeof raw.updatedAt === 'string' ? raw.updatedAt : '';
+    } catch (_) { return ''; }
+  })(),
+};
 function cleanPrefsMap(obj, max) {
   const out = {};
   let n = 0;
@@ -368,7 +374,7 @@ async function flushPrefs() {
   prefsDirty = false;
   try {
     const tmp = PREFS_FILE + '.tmp';
-    const payload = { ...prefs, updatedAt: prefsUpdatedAt };
+    const payload = { ...prefs, updatedAt: prefsState.updatedAt };
     await fs.promises.writeFile(tmp, JSON.stringify(payload), 'utf8');
     await fs.promises.rename(tmp, PREFS_FILE);
   } catch (e) {
@@ -697,402 +703,7 @@ function buildSongFromQuery(query) {
 }
 
 // ---------- 路由 ----------
-
-async function handleApi(req, res, url) {
-  const p = url.pathname;
-  const q = url.searchParams;
-
-  // ----- 直播频道表 -----
-  if (p === '/api/v1/live/channels' && req.method === 'GET') {
-    return sendJson(res, 200, liveSource.list({
-      group: q.get('group'), keyword: q.get('keyword'),
-      limit: Math.min(Math.max(1, Number(q.get('limit') || 3000)), 5000),
-    }));
-  }
-  if (p === '/api/v1/live/refresh' && req.method === 'POST') {
-    const ok = await liveSource.refresh();
-    return sendJson(res, ok ? 200 : 502, { ok, meta: liveSource.meta });
-  }
-
-  // ----- 健康 / 音源 -----
-  if (p === '/api/v1/health/live' && req.method === 'GET') {
-    const meta = liveSource.meta || {};
-    const refreshMs = Math.max(1, Number(process.env.LIVE_REFRESH_HOURS || 24)) * 3600 * 1000;
-    const ageMs = meta.fetchedAt ? Date.now() - new Date(meta.fetchedAt).getTime() : Infinity;
-    const channels = liveSource.channels.length;
-    const ok = !!meta.fetchedAt && ageMs < 2 * refreshMs && channels > 0;
-    const reason = !meta.fetchedAt ? '直播频道表从未拉取'
-      : !(ageMs < 2 * refreshMs) ? '直播频道表已超过 2×刷新周期未更新'
-      : channels <= 0 ? '直播频道数为 0' : undefined;
-    return sendJson(res, 200, { ok, reason, uptime: Math.floor(process.uptime()), fetchedAt: meta.fetchedAt, channels, refreshMs });
-  }
-  if (p === '/api/v1/health/ready' && req.method === 'GET') {
-    const checks = await healthChecks();
-    const ready = checks.disk.ok && (checks.lx.ok || checks.kw.ok) && checks.ffmpeg.ok;
-    if (!checks.ffmpeg.ok) console.warn('[ready] ffmpeg 不可用，readiness 置为未就绪');
-    if (!checks.live.ok) console.warn(`[ready] 直播源暂不可用（channels=${checks.live.channels}），不影响 ready`);
-    return sendJson(res, ready ? 200 : 503, { ok: ready, ready, checks });
-  }
-  if (p === '/api/v1/health' && req.method === 'GET') {
-    const rate = (h, m) => (h + m > 0) ? Number((h / (h + m)).toFixed(3)) : null;
-    const checks = await healthChecks();
-    return sendJson(res, 200, {
-      app: 'maidong-ktv-server', version: VERSION, ready: sandbox.ready,
-      live: { channels: liveSource.channels.length, fetchedAt: liveSource.meta.fetchedAt, error: liveSource.meta.error },
-      lx: sandbox.currentInfo(),
-      sync: readSyncStatus(),
-      uptime: Math.floor(process.uptime()),
-      caches: {
-        museUrl: { entries: museUrlCache.size, hitRate: rate(stats.museHit, stats.museMiss) },
-        kwUrl: { entries: kwUrlCache.size, hitRate: rate(stats.kwHit, stats.kwMiss) },
-        songFiles: cache.status().cached,
-        queue: (queue.list && queue.list().length) || 0,
-      },
-      checks,
-      disk: diskState,
-      backup: backupState,
-      auth: ACCESS_TOKEN ? 'on' : 'off',
-    });
-  }
-  if (p === '/api/v1/metrics' && req.method === 'GET') {
-    return sendJson(res, 200, {
-      ...metrics,
-      uptime: Math.floor(process.uptime()),
-      downloads: dlBudget.stats(),
-      hls: hlsSem.stats(),
-      songCache: { pending: cache.pending.length, active: cache.active },
-      bulk: { running: !!bulk.state.running, done: bulk.state.done, failed: bulk.state.failed },
-      disk: diskState,
-      cache: cacheUsage,
-      backup: backupState,
-      checks: await healthChecks(),
-    });
-  }
-  if (p === '/api/v1/sources' && req.method === 'GET') {
-    return sendJson(res, 200, {
-      kw: { id: kw.ID, name: kw.NAME, actions: ['search', 'lyric', 'board'] },
-      lx: sandbox.currentInfo(),
-    });
-  }
-
-  // ----- LX 音源脚本管理 -----
-  if (p === '/api/v1/lx/import' && req.method === 'POST') {
-    // 导入脚本会改变沙箱执行内容，必须显式鉴权；未配置 ACCESS_TOKEN 时直接拒绝。
-    if (!ACCESS_TOKEN) return sendJson(res, 503, { ok: false, error: '必须先设置 ACCESS_TOKEN 才能导入脚本' });
-    const supplied = auth.suppliedToken(req, url, { preferQuery: false });
-    const authenticated = supplied === ACCESS_TOKEN;
-    console.log(JSON.stringify({ at: new Date().toISOString(), event: 'lx/import', ip: req.socket.remoteAddress || 'unknown', bytes: Number(req.headers['content-length'] || 0), authenticated }));
-    if (!authenticated) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
-    const body = await readBody(req);
-    let script = null;
-    const contentType = String(req.headers['content-type'] || '');
-    if (contentType.includes('application/json')) {
-      try { script = JSON.parse(body.toString('utf8')).script; } catch (_) { /* ignore */ }
-    }
-    if (script == null) script = body.toString('utf8');
-    if (!script || script.length < 32) return sendJson(res, 400, { ok: false, error: '脚本内容为空' });
-    const result = await importLxScript(script);
-    return sendJson(res, result.ok ? 200 : 400, result);
-  }
-  if (p === '/api/v1/lx/current' && req.method === 'GET') {
-    return sendJson(res, 200, sandbox.currentInfo());
-  }
-  if (p === '/api/v1/lx/current' && req.method === 'DELETE') {
-    clearPersistedLx();
-    await sandbox.load('// cleared');
-    sandbox.ready = false;
-    return sendJson(res, 200, { ok: true });
-  }
-
-  // ----- 搜索 / 榜单 / 歌词 -----
-  if (p === '/api/v1/search' && req.method === 'GET') {
-    const keyword = (q.get('keyword') || '').trim();
-    if (!keyword) return sendJson(res, 400, { error: '缺少 keyword' });
-    const page = Number(q.get('page') || 1);
-    const limit = Math.min(Number(q.get('limit') || 30), 50);
-    try {
-      const songs = await kwCached('search|' + keyword + '|' + page + '|' + limit, 60_000, () => kw.search(keyword, page, limit));
-      return sendJson(res, 200, { keyword, page, limit, songs: songs.map((s) => ({ ...s, cached: cache.has(s.songId) })) });
-    } catch (e) {
-      return sendJson(res, 502, { error: e.message });
-    }
-  }
-  if (p === '/api/v1/board' && req.method === 'GET') {
-    return sendJson(res, 200, { boards: kw.BOARDS });
-  }
-
-  // ----- muse.db 排行榜（与安卓端同源） -----
-  if (p === '/api/v1/muse/rank' && req.method === 'GET') {
-    return sendJson(res, 200, { available: museRank.available(), boards: museRank.rankPlaylists() });
-  }
-  if (p === '/api/v1/muse/rank/songs' && req.method === 'GET') {
-    const id = q.get('id') || '';
-    if (!id) return sendJson(res, 400, { error: '缺少 id' });
-    const page = Math.max(1, Number(q.get('page') || 1));
-    const pageSize = Math.min(Math.max(1, Number(q.get('pageSize') || 30)), 100);
-    const r = museRank.rankSongs(id, page, pageSize);
-    return sendJson(res, 200, { songs: r.songs, total: r.total, page, pageSize });
-  }
-  if (p === '/api/v1/board/songs' && req.method === 'GET') {
-    const id = q.get('id') || '';
-    const board = kw.BOARDS.find((b) => b.id === id);
-    if (!board) return sendJson(res, 400, { error: '未知榜单 id' });
-    try {
-      const songs = await kwCached('board|' + board.bangId + '|' + q.get('page') + '|' + q.get('limit'), 300_000,
-        () => kw.boardSongs(board.bangId, Number(q.get('page') || 1), Math.min(Number(q.get('limit') || 100), 100)));
-      return sendJson(res, 200, { board: board.name, songs: songs.map((s) => ({ ...s, cached: cache.has(s.songId) })) });
-    } catch (e) {
-      return sendJson(res, 502, { error: e.message });
-    }
-  }
-  if (p === '/api/v1/lyric' && req.method === 'GET') {
-    const songId = q.get('songId') || '';
-    if (!songId) return sendJson(res, 400, { error: '缺少 songId' });
-    try {
-      return sendJson(res, 200, { songId, lyric: await kwCached('lyric|' + songId, 6 * 3600_000, () => kw.lyric(songId)) });
-    } catch (e) {
-      return sendJson(res, 404, { error: e.message });
-    }
-  }
-
-  // ----- 解析播放地址（播放时自动入 NAS 曲库） -----
-  if (p === '/api/v1/song/url' && req.method === 'GET') {
-    const song = buildSongFromQuery(q);
-    if (!song) return sendJson(res, 400, { error: '缺少 songId' });
-    const url = await resolveSongUrl(song);
-    if (!url) return sendJson(res, 502, { error: '解析失败：无可用播放地址（内置酷我与 LX 脚本均未命中）' });
-    cache.autoCache(song);
-    return sendJson(res, 200, { songId: song.songId, quality: song.quality, url, cached: cache.has(song.songId) });
-  }
-
-  // ----- 曲库（NAS 缓存） -----
-  if (p === '/api/v1/library' && req.method === 'GET') {
-    return sendJson(res, 200, { songs: cache.list(), status: cache.status() });
-  }
-  // 安卓端点播缓存探测：按 muse 原文件名查（内部映射「歌手 - 歌名.ts」落盘名）
-  if (p === '/api/v1/library/ts/check' && req.method === 'GET') {
-    const file = q.get('file') || '';
-    if (!/^[\w\u4e00-\u9fa5\-. ]+\.(ts|ls)$/i.test(file)) return sendJson(res, 400, { error: '非法文件名' });
-    const orig = path.join(TS_DIR, file);
-    if (await statSize(orig) > 0) return sendJson(res, 200, { exists: true, file });
-    const friendly = bulk.findExistingByMuseFile(file);
-    if (friendly) return sendJson(res, 200, { exists: true, file: path.basename(friendly) });
-    return sendJson(res, 200, { exists: false });
-  }
-  // 安卓端点播换链：服务端调官方接口拿 CDN 直链，返回 NAS /ts 代理地址（未缓存会代下载并入库）
-  if (p === '/api/v1/muse/url' && req.method === 'GET') {
-    const no = (q.get('no') || '').trim();
-    if (!/^\d{4,12}$/.test(no)) return sendJson(res, 400, { ok: false, error: '非法编号' });
-    const pathU = await resolveMuseUrl(no);
-    if (!pathU) return sendJson(res, 502, { ok: false, error: '换链失败' });
-    return sendJson(res, 200, { ok: true, path: pathU });
-  }
-  // muse.db 原生曲库（bulk 批量下载的 .ts / MV），服务器分页浏览
-  if (p === '/api/v1/library/ts' && req.method === 'GET') {
-    const page = Math.max(1, Number(q.get('page') || 1));
-    const pageSize = Math.min(Math.max(1, Number(q.get('pageSize') || 30)), 100);
-    const keyword = (q.get('keyword') || '').trim().toLowerCase();
-    const all = await tsLibraryAll();
-    const filtered = keyword
-      ? all.filter((e) => ((e.title || '') + ' ' + (e.singer || '')).toLowerCase().includes(keyword))
-      : all;
-    const from = (page - 1) * pageSize;
-    return sendJson(res, 200, {
-      songs: filtered.slice(from, from + pageSize),
-      total: filtered.length,
-      page,
-      pageSize,
-    });
-  }
-  if (p === '/api/v1/library/cache' && req.method === 'POST') {
-    const body = await readBody(req);
-    let payload;
-    try { payload = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-    const songs = Array.isArray(payload) ? payload : (payload.songs || [payload]);
-    const added = cache.batchCache(songs);
-    return sendJson(res, 200, { ok: true, added, status: cache.status() });
-  }
-  if (p === '/api/v1/library/status' && req.method === 'GET') {
-    return sendJsonCached(req, res, cache.status());
-  }
-  if (p === '/api/v1/library/status/clear-failed' && req.method === 'POST') {
-    cache.failed = {};
-    return sendJson(res, 200, cache.status());
-  }
-
-  // ----- muse.db 全库批量下载（最常唱优先） -----
-  if (p === '/api/v1/bulk/status' && req.method === 'GET') {
-    return sendJsonCached(req, res, bulkStatusCached());
-  }
-  if (p === '/api/v1/bulk/import' && req.method === 'POST') {
-    try {
-      const n = await bulk.importCatalog();
-      return sendJson(res, 200, { ok: true, catalog: n });
-    } catch (e) { return sendJson(res, 500, { error: e.message }); }
-  }
-  if (p === '/api/v1/bulk/start' && req.method === 'POST') {
-    const body = await readBody(req);
-    let opts = {};
-    try { opts = JSON.parse(body.toString('utf8') || '{}') || {}; } catch (_) {}
-    const r = bulk.start(opts);
-    return sendJson(res, r.ok ? 200 : 409, r);
-  }
-  if (p === '/api/v1/bulk/stop' && req.method === 'POST') {
-    return sendJson(res, 200, bulk.stop());
-  }
-  // 扫库补缺：全库扫描已下载文件，缺失/损坏（ts 校验不过）的自动补下
-  if (p === '/api/v1/bulk/scan' && req.method === 'POST') {
-    const body = await readBody(req);
-    let opts = {};
-    try { opts = JSON.parse(body.toString('utf8') || '{}') || {}; } catch (_) {}
-    const r = bulk.start({ mode: 'scan', verify: opts.verify !== false });
-    return sendJson(res, r.ok ? 200 : 409, r);
-  }
-  // 编号MV补下：读取反盗版记录文件（bulk-antipiracy.txt），设备轮询换真链补下，成功移出记录
-  if (p === '/api/v1/bulk/mv' && req.method === 'POST') {
-    const r = bulk.start({ mode: 'mv' });
-    return sendJson(res, r.ok ? 200 : 409, r);
-  }
-  const libRemove = p.match(/^\/api\/v1\/library\/([^/]+)$/);
-  if (libRemove && req.method === 'DELETE') {
-    const ok = cache.remove(decodeURIComponent(libRemove[1]));
-    return sendJson(res, ok ? 200 : 404, { ok });
-  }
-
-  // ----- 点歌队列 -----
-  if (p === '/api/v1/queue' && req.method === 'GET') {
-    return sendJson(res, 200, { items: queue.list(), history: queue.getHistory(), current: queue.current() });
-  }
-  if (p === '/api/v1/queue' && req.method === 'POST') {
-    const body = await readBody(req);
-    let song;
-    try { song = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-    if (!song.songId) return sendJson(res, 400, { error: '缺少 songId' });
-    if (!song.musicInfo) song.musicInfo = kw.musicInfo(song.songId, song.title || '', song.singer || '');
-    const item = queue.add(song);
-    if (!item) return sendJson(res, 200, { ok: false, error: '歌曲已在队列中' });
-    queueChanged();
-    return sendJson(res, 200, { ok: true, item, items: queue.list() });
-  }
-  // 按曲库条目（muse.db 榜单/曲库）点唱：自动按「歌名 歌手」搜酷我并加入队列
-  if (p === '/api/v1/queue/by-no' && req.method === 'POST') {
-    const body = await readBody(req);
-    let entry;
-    try { entry = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-    const no = String(entry.no || '').trim();
-    if (!no) return sendJson(res, 400, { error: '缺少 no' });
-    const title = String(entry.title || '');
-    const singer = String(entry.singer || '');
-    // 服务器已缓存该 MV → 直接入队视频条目（网页端 hls.js 播放，天然支持进度/切歌）；
-    // 同时按「歌名 歌手」搜酷我拿 songId/musicInfo，歌词面板照常工作。
-    const mvSrc = await findMvSource(no);
-    if (mvSrc) {
-      const museEntry = bulk.entryByNo(no) || {};
-      const base = {
-        songId: 'mv_' + no,
-        title: museEntry.title || title,
-        singer: museEntry.singer || singer,
-        videoUrl: '/hls/' + no + '/index.m3u8',
-      };
-      try {
-        const songs = await kw.search([base.title, base.singer].filter(Boolean).join(' '), 1, 1);
-        const pick = songs.find((s) => s && s.songId);
-        if (pick) {
-          base.songId = pick.songId;
-          base.musicInfo = pick.musicInfo || kw.musicInfo(pick.songId, base.title, base.singer);
-        }
-      } catch (_) { /* 歌词匹配失败不影响视频播放 */ }
-      const item = queue.add(base);
-      if (!item) return sendJson(res, 200, { ok: false, error: '歌曲已在队列中' });
-      queueChanged();
-      return sendJson(res, 200, { ok: true, item, items: queue.list() });
-    }
-    try {
-      const keyword = [title, singer].filter(Boolean).join(' ');
-      const songs = await kw.search(keyword, 1, 5);
-      const pick = songs.find((s) => s && s.songId);
-      if (!pick) return sendJson(res, 404, { error: '未找到可点唱的在线版本：' + title });
-      pick.title = pick.title || title;
-      pick.singer = pick.singer || singer;
-      if (!pick.musicInfo) pick.musicInfo = kw.musicInfo(pick.songId, pick.title, pick.singer);
-      const item = queue.add(pick);
-      if (!item) return sendJson(res, 200, { ok: false, error: '歌曲已在队列中' });
-      queueChanged();
-      return sendJson(res, 200, { ok: true, item, items: queue.list() });
-    } catch (e) {
-      return sendJson(res, 502, { error: e.message });
-    }
-  }
-  if (p === '/api/v1/queue/played' && req.method === 'POST') {
-    const item = queue.played(Number(q.get('index') || 0));
-    if (item) queueChanged();
-    return sendJson(res, 200, { ok: !!item, items: queue.list() });
-  }
-  const queueRemove = p.match(/^\/api\/v1\/queue\/(\d+)$/);
-  if (queueRemove && req.method === 'DELETE') {
-    const item = queue.remove(queueRemove[1]);
-    if (item) queueChanged();
-    return sendJson(res, item ? 200 : 404, { ok: !!item, items: queue.list() });
-  }
-  if (p === '/api/v1/queue/clear' && req.method === 'POST') {
-    const removed = queue.clear();
-    queueChanged();
-    return sendJson(res, 200, { ok: true, removed });
-  }
-  // 队列内调序（置顶=move 到 0）：电视端「置顶播放」不再删了重加
-  if (p === '/api/v1/queue/move' && req.method === 'POST') {
-    const body = await readBody(req);
-    let data;
-    try { data = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-    const item = queue.move(Number(data.from), Number(data.to));
-    if (!item) return sendJson(res, 400, { error: '索引越界或参数无效' });
-    queueChanged();
-    return sendJson(res, 200, { ok: true, item, items: queue.list() });
-  }
-
-  // ----- 收藏 / 播放次数（服务端持久化，多设备共享） -----
-  if (p === '/api/v1/prefs' && req.method === 'GET') {
-    return sendJson(res, 200, { ...prefs, updatedAt: prefsUpdatedAt });
-  }
-  if (p === '/api/v1/prefs' && req.method === 'POST') {
-    const body = await readBody(req);
-    let data;
-    try { data = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-    if (!data || typeof data !== 'object') return sendJson(res, 400, { error: '参数无效' });
-    if (data.baseUpdatedAt && data.baseUpdatedAt !== prefsUpdatedAt) {
-      return sendJson(res, 409, { error: 'prefs 已被其他设备更新，请重试', updatedAt: prefsUpdatedAt, prefs: { ...prefs, updatedAt: prefsUpdatedAt } });
-    }
-    if (data.favs && typeof data.favs === 'object') prefs.favs = cleanPrefsMap(data.favs, 2000);
-    if (data.playCounts && typeof data.playCounts === 'object') prefs.playCounts = cleanPrefsMap(data.playCounts, 5000);
-    prefsUpdatedAt = new Date().toISOString();
-    savePrefsSoon();
-    return sendJson(res, 200, { ok: true, updatedAt: prefsUpdatedAt });
-  }
-
-  // ----- 队列实时推送（SSE）：电视端用 EventSource 订阅，比 5 秒轮询更及时也更省 -----
-  if (p === '/api/v1/events' && req.method === 'GET') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-      ...corsHeaders(),
-    });
-    res.write('retry: 3000\n\n');
-    const send = (ev, payload) => {
-      try { res.write(`event: ${ev}\ndata: ${JSON.stringify(payload)}\n\n`); } catch (_) { /* ignore */ }
-    };
-    send('queue', { items: queue.list(), current: queue.current() });
-    sseClients.add(res);
-    const hb = setInterval(() => {
-      try { res.write(': ping\n\n'); } catch (_) { /* ignore */ }
-    }, 25_000);
-    if (hb.unref) hb.unref();
-    req.on('close', () => { clearInterval(hb); sseClients.delete(res); });
-    return null;
-  }
-
-  return null; // 未匹配
-}
+// API 路由按域拆分到 src/routes/，装配见文件下方的 apiRoutes。
 
 function handleStream(req, res, url) {
   const song = buildSongFromQuery(url.searchParams);
@@ -1692,6 +1303,36 @@ function handleStatic(req, res, url) {
   }
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not Found');
+}
+
+// ---------- API 路由装配：按域拆分到 src/routes/*，依赖显式注入 ----------
+const apiCtx = {
+  sendJson, sendJsonCached, readBody, corsHeaders, path,
+  auth, ACCESS_TOKEN, VERSION,
+  sandbox, liveSource, cache, queue, bulk, museRank, kw, kwCached, kwUrlCache,
+  stats, metrics, dlBudget, hlsSem, diskState, backupState, cacheUsage, museUrlCache,
+  prefs, prefsState,
+  bulkStatusCached, buildSongFromQuery, resolveSongUrl, resolveMuseUrl,
+  healthChecks, readSyncStatus, importLxScript, clearPersistedLx,
+  cleanPrefsMap, savePrefsSoon, tsLibraryAll, statSize, findMvSource, queueChanged,
+  sseClients, TS_DIR,
+};
+const apiRoutes = [
+  createLiveRoutes(apiCtx),
+  createSystemRoutes(apiCtx),
+  createLibraryRoutes(apiCtx),
+  createQueueRoutes(apiCtx),
+];
+
+/**
+ * API 分发：依次询问各域路由是否匹配；匹配则路由自己写响应并返回 true。
+ * 未匹配返回 false（调用方回 404）。
+ */
+async function handleApi(req, res, url) {
+  for (const handler of apiRoutes) {
+    if (await handler(req, res, url)) return true;
+  }
+  return false;
 }
 
 const server = http.createServer((req, res) => {

@@ -25,7 +25,7 @@ jobs:
       - name: Syntax check (server + TV 前端 JS)
         run: |
           node --check server.js
-          for f in src/*.js web-tv/assets/*.js; do node --check "$f"; done
+          for f in src/*.js src/routes/*.js web-tv/assets/*.js; do node --check "$f"; done
 
       - name: 配置一致性检查
         run: bash config-check.sh

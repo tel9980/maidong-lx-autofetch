@@ -8,6 +8,10 @@
 ## [Unreleased]
 
 ### Added
+- `src/routes/{live,system,library,queue}.js`：把 30+ 个 `/api/v1/*` 路由从 `server.js` 按域拆出，
+  依赖经 `apiCtx` 显式注入。
+- `test/routes.test.js`：7 个路由级单测（匹配、参数钳制、prefs 冲突、鉴权拒绝、404 兜底）。
+- `docs/grafana/`：Grafana 看板 JSON（`maidong-ktv`）、Prometheus 告警规则与接入说明。
 - `LICENSE`：分层授权声明——本仓库原创部分采用 MIT；上游代码授权状态不明，不主张 MIT。
 - `upgrade-upstream.sh`：上游升级助手，预览补丁冲突后可选更新 `Dockerfile` 的锁定 commit。
 - `config-check.sh`：提交前一致性检查（补丁源文件、上游版本、CI 配置、必需密钥、文档版本号）。
@@ -17,6 +21,8 @@
 - `test/auth-login.test.js`：登录页、错误 token、302 清洗与 cookie 属性的回归测试。
 
 ### Changed
+- `server.js` 只保留启动装配与 `handleApi` 分发；`prefsUpdatedAt` 改为 `prefsState.updatedAt` 对象引用。
+- Dockerfile 补 `COPY src/routes/`；CI 语法检查覆盖 `src/routes/*.js`。
 - 文档中的鉴权用法改为优先 `/login`；旧的 `?token=` 仍兼容，但校验通过后 302 到去掉 token 的干净 URL。
 - CI 不再硬编码上游 commit，改为从 `Dockerfile` 读取，避免与镜像构建锁定版本不一致。
 - `.env.example` 的 `ACCESS_TOKEN` 注释同步为 `/login` 用法。

@@ -147,6 +147,9 @@ docker compose up -d
 
 - **工程化收尾（同版本内）**：`server.js` 的鉴权逻辑抽到 `src/auth.js`（登录表单、cookie、
   token 优先级、回环豁免、LX 导入专用鉴权），新增 6 个纯函数单测；`/login`、`Authorization` 行为不变。
+- **API 路由按域拆分**：`/api/v1/*` 从 `server.js` 搬到 `src/routes/{live,system,library,queue}.js`，
+  依赖通过 `apiCtx` 显式注入；`server.js` 只保留装配与分发，新增 `test/routes.test.js` 7 个路由级单测。
+  接口路径、方法、响应结构与拆分前一致。
 - **手机端 `/m` 边界声明**：手机点歌页来自上游固定 commit `3c7b4c8` 的 `web/m/index.html`，
   本仓库不补丁、只负责服务端路由与冒烟校验（`GET /m` 返回 200）。上游仓库无 LICENSE，按固定 commit 引用。
 - **监控配置示例**：`docs/grafana/` 提供 Grafana 看板 JSON（`maidong-ktv`）与 Prometheus 告警规则示例，

@@ -30,6 +30,7 @@ COPY server.js ./server.js
 COPY src/live-source.js ./src/live-source.js
 COPY src/lx-autofetch.js ./src/lx-autofetch.js
 COPY src/auth.js ./src/auth.js
+COPY src/routes/ ./src/routes/
 COPY src/server-utils.js ./src/server-utils.js
 COPY src/dl-budget.js ./src/dl-budget.js
 COPY src/cache.js ./src/cache.js

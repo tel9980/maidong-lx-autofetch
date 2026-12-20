@@ -6,13 +6,14 @@
 镜像构建时（`Dockerfile`）：
 
 1. 从上游锁定 commit（`ARG UPSTREAM_COMMIT`）拉完整源码；
-2. 用本仓库的文件覆盖 `server.js`、`src/` 下若干模块（含本仓库原创的 `src/auth.js`）、`web/tv/` 页面。
+2. 用本仓库的文件覆盖 `server.js`、`src/` 下若干模块（含本仓库原创的 `src/auth.js` 与 `src/routes/`）、`web/tv/` 页面。
 
 因此：
 
 - 本仓库 `src/` 里**只放补丁模块**，其余上游模块（如 `ets.js`、`kw.js`、`hls.js` 等）
    **不入库**，由 CI / 构建时补齐；
 - `src/auth.js` 是本仓库原创的鉴权模块（从 `server.js` 抽离），**不是**上游文件，必须入库；
+- `src/routes/` 是本仓库原创的 API 路由模块（live / system / library / queue），**不是**上游文件，必须入库；
 - 要改上游代码，请改本仓库对应的补丁文件，不要把上游整棵源码拷进来；
 - 上游代码**没有开源许可证**，本仓库不对它主张 MIT，详见 `LICENSE`。提交前请留意授权边界。
 
@@ -54,7 +55,7 @@ CI 里的做法完全一致，见 `.github/workflows/docker.yml`。
 ```bash
 bash config-check.sh        # 配置一致性：补丁源文件、上游版本、CI、密钥、文档
 node --check server.js      # 语法
-for f in src/*.js web-tv/assets/*.js; do node --check "$f"; done
+for f in src/*.js src/routes/*.js web-tv/assets/*.js; do node --check "$f"; done
 node --test test/*.test.js  # 单测（先补齐上游依赖）
 ```
 
@@ -71,6 +72,7 @@ node --test test/*.test.js  # 单测（先补齐上游依赖）
 - `server.js` 是补丁版，**不要**用上游原版覆盖它；
 - 新增本地模块请同步在 `Dockerfile` 加一行 `COPY src/xxx.js ./src/xxx.js`，否则镜像里没有；
 - 改鉴权逻辑请改 `src/auth.js` 并补 `test/auth-module.test.js`；`/login` 流程另有 `test/auth-login.test.js` 覆盖；
+- 新增/修改 API 路由请改 `src/routes/<域>.js`，依赖从 `server.js` 的 `apiCtx` 显式注入，并补 `test/routes.test.js`；
 - `/m` 手机页来自上游固定 commit，本仓库只做边界声明与 `GET /m` 冒烟，不要在本地补丁该文件；
 - 涉及鉴权、URL 参数、代理转发的改动，请补 `test/` 下的回归测试；
 - 公开暴露的凭据（token、签名密钥）不要出现在 URL 里，用 HttpOnly cookie 或请求头；
