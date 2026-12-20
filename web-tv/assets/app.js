@@ -1004,6 +1004,32 @@ function startQueueEvents() {
 }
 
 // ---------- 启动 ----------
+// 电视端 WebView 遥控器快捷键入口：APK 通过 evaluateJavascript 调用 mdGo('live') / mdGo('song') 一键直达。
+// 也便于在地址后加 #live / #song 直接进对应页面（老电视没有专用键时的兜底）。
+window.mdGo = function (page) {
+  if (page === 'home') { showHome(); return true; }
+  const titles = {
+    live: '电视直播', song: '歌名', singer: '歌星', local: '本地曲库',
+    chang: '常唱', fav: '收藏', cat: '分类', rank: '排行榜'
+  };
+  if (Object.prototype.hasOwnProperty.call(titles, page)) { showSub(page, titles[page]); return true; }
+  return false;
+};
+// 首页数字键快捷：1 = K歌(歌名搜索)，2 = 直播。仅首页生效，搜索页/输入框照常接受数字。
+document.addEventListener('keydown', (e) => {
+  if (!$('#home').classList.contains('show')) return;
+  if (e.key === '1') { e.preventDefault(); window.mdGo('song'); }
+  else if (e.key === '2') { e.preventDefault(); window.mdGo('live'); }
+});
+// 地址栏 hash 直达：/tv#live 进直播、/tv#song 进歌名搜索（没有专用键的电视/浏览器兜底）
+const initialHash = (location.hash || '').replace(/^#/, '');
+if (initialHash) window.mdGo(initialHash);
+else {
+  // 开机进首页时焦点默认落在「歌名」卡（K歌主入口），老人按一下回车即进点歌。
+  // hash 直达了某页面时不干预，避免把焦点丢到已隐藏的首页卡片上。
+  const kCard = $('#home .card[data-go="song"]');
+  if (kCard) kCard.focus();
+}
 buildKb();
 refreshStatus();
 setInterval(refreshStatus, 15000);

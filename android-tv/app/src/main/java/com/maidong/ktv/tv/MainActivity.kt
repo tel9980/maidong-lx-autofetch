@@ -335,6 +335,18 @@ class MainActivity : AppCompatActivity() {
             showSetup()
             return true
         }
+        // 遥控器「电视/TV」/「音乐」专用键：一键直达对应页面，老人不用在首页找卡片。
+        // 只在已连上电视页时拦截；未连接时交给系统默认处理，不吞掉按键。
+        val shortcut = when (keyCode) {
+            KeyEvent.KEYCODE_TV -> "live"
+            KeyEvent.KEYCODE_MUSIC -> "song"
+            else -> null
+        }
+        if (shortcut != null && pageLoaded && ::webView.isInitialized && event.repeatCount == 0) {
+            if (fullscreenView != null) hideCustomView()
+            webView.evaluateJavascript("window.mdGo && window.mdGo('$shortcut')", null)
+            return true
+        }
         // 主页不显示设置入口；返回键只交给网页返回历史或退出应用。
         if (keyCode == KeyEvent.KEYCODE_BACK && pageLoaded && ::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
