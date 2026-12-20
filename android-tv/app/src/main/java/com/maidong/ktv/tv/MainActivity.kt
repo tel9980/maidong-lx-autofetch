@@ -17,6 +17,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.JavascriptInterface
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -47,6 +48,16 @@ class MainActivity : AppCompatActivity() {
     private var connectionExecutor: ExecutorService? = null
     private var setupGeneration = 0
     private var pageLoaded = false
+    // 网页当前是否处于子页（含开机默认进的直播页），由 JS 桥接同步推送，供返回键判断。
+    @Volatile private var subPageActive = false
+
+    // JS 桥接：网页切页时调用 mdBridge.onPage(name)，name 为 null/'home' 表示回到首页。
+    inner class MdBridge {
+        @JavascriptInterface
+        fun onPage(name: String?) {
+            subPageActive = !name.isNullOrEmpty() && name != "home"
+        }
+    }
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     private val configuredUrl: String
@@ -98,6 +109,7 @@ class MainActivity : AppCompatActivity() {
                 settings.allowContentAccess = true
                 settings.cacheMode = WebSettings.LOAD_DEFAULT
                 settings.userAgentString = settings.userAgentString + " MaidongKtvTV/1.0"
+                addJavascriptInterface(MdBridge(), "mdBridge")
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 webViewClient = object : WebViewClient() {
@@ -345,6 +357,12 @@ class MainActivity : AppCompatActivity() {
         if (shortcut != null && pageLoaded && ::webView.isInitialized && event.repeatCount == 0) {
             if (fullscreenView != null) hideCustomView()
             webView.evaluateJavascript("window.mdGo && window.mdGo('$shortcut')", null)
+            return true
+        }
+        // 返回键：网页在子页（含开机默认进的直播页）时回首页，避免老人想点歌却误退出应用。
+        // subPageActive 由网页在切页时同步推送，读取本地字段即可，无异步竞态。
+        if (keyCode == KeyEvent.KEYCODE_BACK && pageLoaded && ::webView.isInitialized && fullscreenView == null && subPageActive) {
+            webView.evaluateJavascript("window.mdBack && window.mdBack()", null)
             return true
         }
         // 主页不显示设置入口；返回键只交给网页返回历史或退出应用。

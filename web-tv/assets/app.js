@@ -32,6 +32,7 @@ let currentSong = null, lyricLines = [], vocalOn = true, lyricCurTime = 0;
 let subPage = null, subTitle = '';
 let liveChannels = [], liveGroups = [], liveMeta = {};
 let liveGroup = '全部', liveKeyword = '', livePage = 1, livePlaying = null;
+let liveFocusPending = false; // 开机进直播时，频道表首次渲染后把焦点落到第一个频道
 const LIVE_PAGE_SIZE = 20;
 let liveHls = null;
 let libSongs = [], libPage = 1, libTotal = 1;
@@ -52,6 +53,11 @@ function showHome() {
   stopLivePlayback();
   subPage = null;
   $('#home').classList.add('show'); $('#subpage').classList.remove('show');
+  notifyPageState('home');
+}
+// 把当前页面状态同步给 APK 壳（遥控器返回键据此判断回首页还是退出）。
+function notifyPageState(name) {
+  try { if (window.mdBridge && window.mdBridge.onPage) window.mdBridge.onPage(name); } catch (_) {}
 }
 function showSub(name, title) {
   if (batchMode) { batchMode = false; batchSel.clear(); setBatchUI(false); }
@@ -71,6 +77,7 @@ function showSub(name, title) {
   $('#liveVideo').style.display = 'none';
   $('#liveEmpty').style.display = live ? 'flex' : 'none';
   enterPage(name);
+  notifyPageState(name);
 }
 function enterPage(name) {
   if (name === 'rank') renderBoards();
@@ -903,6 +910,13 @@ function renderLiveList() {
     box.appendChild(row);
   });
   if (!slice.length) box.innerHTML = '<div class="empty">' + (kw ? '没有匹配的频道' : '该分组暂无频道') + '</div>';
+  // 开机默认进直播时，频道行异步渲染完把焦点落到第一个频道，老人按确定键即播放。
+  // 仅首次加载生效，避免打字筛选/翻页时抢走搜索框焦点。
+  if (liveFocusPending && slice.length) {
+    liveFocusPending = false;
+    const first = box.querySelector('.live-row');
+    if (first) first.focus();
+  }
 }
 // 直播频道筛选：输入防抖，避免每敲一个字就重排列表（保住遥控器焦点）
 let liveFilterTimer = null;
@@ -1015,6 +1029,11 @@ window.mdGo = function (page) {
   if (Object.prototype.hasOwnProperty.call(titles, page)) { showSub(page, titles[page]); return true; }
   return false;
 };
+// 遥控器返回键：在任何子页（含直播）按返回都回首页；在首页按返回由 APK 退出应用。
+window.mdBack = function () {
+  if (subPage != null) { showHome(); return true; }
+  return false;
+};
 // 首页数字键快捷：1 = K歌(歌名搜索)，2 = 直播。仅首页生效，搜索页/输入框照常接受数字。
 document.addEventListener('keydown', (e) => {
   if (!$('#home').classList.contains('show')) return;
@@ -1025,10 +1044,10 @@ document.addEventListener('keydown', (e) => {
 const initialHash = (location.hash || '').replace(/^#/, '');
 if (initialHash) window.mdGo(initialHash);
 else {
-  // 开机进首页时焦点默认落在「歌名」卡（K歌主入口），老人按一下回车即进点歌。
-  // hash 直达了某页面时不干预，避免把焦点丢到已隐藏的首页卡片上。
-  const kCard = $('#home .card[data-go="song"]');
-  if (kCard) kCard.focus();
+  // 开机默认直接进电视直播（老人最常用：看电视）。频道表异步加载，
+  // 置位后由 renderLiveList 在首个频道渲染出来时把焦点落到它上面（按确定键即播放）。
+  liveFocusPending = true;
+  window.mdGo('live');
 }
 buildKb();
 refreshStatus();
