@@ -44,6 +44,9 @@ jobs:
           python3 -m unittest discover -s cloud189-sync -p 'test_*.py' -v
 
       - name: Compose 配置校验
+        # LIVE_PROXY_SECRET 在生产必填（空/占位拒绝启动）；这里只校验 compose 语法，注入临时值
+        env:
+          LIVE_PROXY_SECRET: ci-compose-check-secret
         run: |
           docker compose -f docker-compose.yml config -q
 
