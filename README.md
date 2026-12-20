@@ -464,7 +464,7 @@ compose 默认用 `${IMAGE_TAG:-latest}` / `${SYNC_IMAGE_TAG:-latest}`；生产�
 ## 验证
 
 ```bash
-curl http://127.0.0.1:8080/api/v1/health              # version 1.2.0，ready:true，live.channels>0
+curl http://127.0.0.1:8080/api/v1/health              # version 1.4.5，ready:true，live.channels>0
 curl http://127.0.0.1:8080/api/v1/lx/current           # 看 name / sources / hash
 curl http://127.0.0.1:8080/api/v1/live/channels | head -c 300   # 看直播频道表
 cat /vol1/1000/docker/maidong-ktv/data/lx/autofetch.json        # 音源拉取时间、来源 URL、源数量
