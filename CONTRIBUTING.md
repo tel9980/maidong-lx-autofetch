@@ -6,12 +6,13 @@
 镜像构建时（`Dockerfile`）：
 
 1. 从上游锁定 commit（`ARG UPSTREAM_COMMIT`）拉完整源码；
-2. 用本仓库的文件覆盖 `server.js`、`src/` 下若干模块、`web/tv/` 页面。
+2. 用本仓库的文件覆盖 `server.js`、`src/` 下若干模块（含本仓库原创的 `src/auth.js`）、`web/tv/` 页面。
 
 因此：
 
 - 本仓库 `src/` 里**只放补丁模块**，其余上游模块（如 `ets.js`、`kw.js`、`hls.js` 等）
-  **不入库**，由 CI / 构建时补齐；
+   **不入库**，由 CI / 构建时补齐；
+- `src/auth.js` 是本仓库原创的鉴权模块（从 `server.js` 抽离），**不是**上游文件，必须入库；
 - 要改上游代码，请改本仓库对应的补丁文件，不要把上游整棵源码拷进来；
 - 上游代码**没有开源许可证**，本仓库不对它主张 MIT，详见 `LICENSE`。提交前请留意授权边界。
 
@@ -30,17 +31,19 @@ cd maidong-lx-autofetch
 UPSTREAM_COMMIT=$(grep -oE 'UPSTREAM_COMMIT=[0-9a-f]+' Dockerfile | head -1 | cut -d= -f2)
 git clone --quiet --filter=blob:none --no-checkout https://github.com/Mrtangji/maidong-ktv.git /tmp/upstream
 git -C /tmp/upstream checkout --quiet "$UPSTREAM_COMMIT"
+COPIED="$(mktemp)"
 for f in /tmp/upstream/src/*.js; do
   b=$(basename "$f")
-  [ -f "src/$b" ] || cp "$f" "src/$b"
+  if [ ! -f "src/$b" ]; then cp "$f" "src/$b"; echo "src/$b" >> "$COPIED"; fi
 done
+# /m 冒烟测试需要手机页快照（来自上游固定 commit，本仓库不补丁、不入库）
+mkdir -p web/m
+[ -f web/m/index.html ] || cp /tmp/upstream/web/m/index.html web/m/index.html
 node --test test/*.test.js
-```
 
-**测试完务必清理临时补齐的模块**，否则会混进提交：
-
-```bash
-git ls-files --others --exclude-standard src/ | xargs -r rm -f
+# 只删这次临时补齐的文件，别用 git ls-files --others 通配——那会误删本仓库新增的补丁模块（如 src/auth.js）
+xargs -r rm -f < "$COPIED"; rm -f "$COPIED"
+rm -f web/m/index.html; rmdir web/m 2>/dev/null || true
 git status --short   # 确认 src/ 下只剩本仓库的补丁文件
 ```
 
@@ -67,6 +70,8 @@ node --test test/*.test.js  # 单测（先补齐上游依赖）
 
 - `server.js` 是补丁版，**不要**用上游原版覆盖它；
 - 新增本地模块请同步在 `Dockerfile` 加一行 `COPY src/xxx.js ./src/xxx.js`，否则镜像里没有；
+- 改鉴权逻辑请改 `src/auth.js` 并补 `test/auth-module.test.js`；`/login` 流程另有 `test/auth-login.test.js` 覆盖；
+- `/m` 手机页来自上游固定 commit，本仓库只做边界声明与 `GET /m` 冒烟，不要在本地补丁该文件；
 - 涉及鉴权、URL 参数、代理转发的改动，请补 `test/` 下的回归测试；
 - 公开暴露的凭据（token、签名密钥）不要出现在 URL 里，用 HttpOnly cookie 或请求头；
 - 文档里的版本号、端口、命令要与代码一致，改完跑 `config-check.sh`。

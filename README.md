@@ -145,6 +145,13 @@ docker compose up -d
 
 ## 本版优化（v1.4.5）
 
+- **工程化收尾（同版本内）**：`server.js` 的鉴权逻辑抽到 `src/auth.js`（登录表单、cookie、
+  token 优先级、回环豁免、LX 导入专用鉴权），新增 6 个纯函数单测；`/login`、`Authorization` 行为不变。
+- **手机端 `/m` 边界声明**：手机点歌页来自上游固定 commit `3c7b4c8` 的 `web/m/index.html`，
+  本仓库不补丁、只负责服务端路由与冒烟校验（`GET /m` 返回 200）。上游仓库无 LICENSE，按固定 commit 引用。
+- **监控配置示例**：`docs/grafana/` 提供 Grafana 看板 JSON（`maidong-ktv`）与 Prometheus 告警规则示例，
+  全部基于本服务自带的 `/metrics`（`maidong_*` 指标），不需要往运行镜像里塞 exporter。详见
+  [docs/grafana/README.md](docs/grafana/README.md)。
 - **淘汰的文件不再被云盘同步拉回来**：LRU 淘汰时把文件名记到 `data/evicted.json`，
   `cloud189-sync` 同步时跳过这些文件；等你在电视/手机再点这首歌、重新缓存落盘后，
   记录会自动解除，同步恢复正常。开关 `SYNC_RESPECT_EVICTED`（默认开，`0` 关闭）。
@@ -471,12 +478,20 @@ compose 默认用 `${IMAGE_TAG:-latest}` / `${SYNC_IMAGE_TAG:-latest}`；生产�
 curl http://127.0.0.1:8080/api/v1/health              # version 1.4.5，ready:true，live.channels>0
 curl http://127.0.0.1:8080/api/v1/lx/current           # 看 name / sources / hash
 curl http://127.0.0.1:8080/api/v1/live/channels | head -c 300   # 看直播频道表
+curl http://127.0.0.1:8080/m | head -c 200            # 手机点歌页（上游固定 commit 快照）
+curl http://127.0.0.1:8080/metrics | grep maidong_     # Prometheus 指标
 cat /vol1/1000/docker/maidong-ktv/data/lx/autofetch.json        # 音源拉取时间、来源 URL、源数量
 cat /vol1/1000/docker/maidong-ktv/data/live/channels.json | head -c 300  # 直播缓存
 ```
 
 手机 `http://NAS_IP:8080/m` 搜一首歌点播，能出播放地址就通了。
 电视 `http://NAS_IP:8080/tv` 首页点「📺 直播」，能选台出画面就通了。
+
+## 监控（可选）
+
+服务自带 Prometheus 文本指标 `GET /metrics`（请求数、5xx、慢请求、下载/直播并发、磁盘余量等）。
+想在 NAS 上配 Prometheus + Grafana 看板与告警，按 [docs/grafana/README.md](docs/grafana/README.md)
+抓取配置、导入 `dashboard.json`、加载 `alerts.yml` 即可；本仓库不打包监控容器，不影响现有部署。
 
 ## 注意
 

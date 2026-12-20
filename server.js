@@ -38,6 +38,7 @@ process.on('unhandledRejection', (e) => onFatal('unhandledRejection', e));
 const { assertPublicUrl, MAX_REDIRECTS } = require('./src/url-safety');
 const { planEviction } = require('./src/cache-lru');
 const { EvictedStore } = require('./src/evicted');
+const auth = require('./src/auth');
 
 // 直播/代下载仅允许公网地址；内网直播源可显式设 LIVE_ALLOW_PRIVATE_HOSTS=true。
 const LIVE_ALLOW_PRIVATE_HOSTS = /^(1|true|yes|on)$/i.test(String(process.env.LIVE_ALLOW_PRIVATE_HOSTS || ''));
@@ -81,7 +82,8 @@ const KW_URL_TTL = 3 * 60 * 1000;
 
 // ----- 可选访问鉴权（默认关闭；设置 ACCESS_TOKEN 后，HTTP 入口都要带 token） -----
 // 局域网通常不用；放公网或共享网络时建议开启。token 走 query 参数 ?token= 或 header X-Access-Token。
-const ACCESS_TOKEN = process.env.ACCESS_TOKEN || '';
+// 实现已抽到 src/auth.js（登录页、cookie、token 校验），这里只保留开关引用。
+const ACCESS_TOKEN = auth.ACCESS_TOKEN;
 
 // 轻量命中率计数（只统计本进程内的直链解析命中，重启归零）
 const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0 };
@@ -553,30 +555,6 @@ function readBody(req, limit = 8 * 1024 * 1024) {
   });
 }
 
-// 一次性登录页：通过 POST 提交 token 换 cookie，避免 token 出现在 URL / 浏览器历史 / 代理日志 / Referer
-function loginHtml(error = '') {
-  const msg = error ? `<p class="err">${error}</p>` : '';
-  return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>麦动 KTV 登录</title>
-<style>
-  body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#12141a;color:#e8eaf0;
-       display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
-  .card{background:#1d2029;border:1px solid #2d3240;border-radius:12px;padding:32px;width:min(92vw,360px)}
-  h1{font-size:20px;margin:0 0 8px} p{color:#9aa3b5;font-size:13px;margin:0 0 20px}
-  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #3a4050;
-        background:#10121a;color:#e8eaf0;font-size:14px;margin-bottom:14px}
-  button{width:100%;padding:10px;border:0;border-radius:8px;background:#4f8cff;color:#fff;font-size:14px;cursor:pointer}
-  .err{color:#ff8080;margin:0 0 12px}
-</style></head><body><div class="card">
-<h1>麦动 KTV</h1><p>输入访问令牌后自动进入电视端，令牌只写入 HttpOnly cookie。</p>
-${msg}
-<form method="post" action="/login">
-  <input type="password" name="token" placeholder="访问令牌" autocomplete="current-password" required autofocus>
-  <button type="submit">登录</button>
-</form></div></body></html>`;
-}
-
 /** 把读流接到响应：读流出错只结束当前连接，不抛出未捕获异常；客户端断开时销毁读流释放 fd。 */
 function pipeStreamToRes(stream, res) {
   stream.on('error', (e) => {
@@ -801,12 +779,7 @@ async function handleApi(req, res, url) {
   if (p === '/api/v1/lx/import' && req.method === 'POST') {
     // 导入脚本会改变沙箱执行内容，必须显式鉴权；未配置 ACCESS_TOKEN 时直接拒绝。
     if (!ACCESS_TOKEN) return sendJson(res, 503, { ok: false, error: '必须先设置 ACCESS_TOKEN 才能导入脚本' });
-    const cookieToken = (() => {
-      const raw = req.headers.cookie || '';
-      const m = raw.match(/(?:^|;\s*)md_token=([^;]+)/);
-      try { return m ? decodeURIComponent(m[1]) : ''; } catch (_) { return ''; }
-    })();
-    const supplied = req.headers['x-access-token'] || cookieToken || q.get('token');
+    const supplied = auth.suppliedToken(req, url, { preferQuery: false });
     const authenticated = supplied === ACCESS_TOKEN;
     console.log(JSON.stringify({ at: new Date().toISOString(), event: 'lx/import', ip: req.socket.remoteAddress || 'unknown', bytes: Number(req.headers['content-length'] || 0), authenticated }));
     if (!authenticated) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
@@ -1731,36 +1704,8 @@ const server = http.createServer((req, res) => {
 
   // 一次性登录页：POST token 换 cookie。必须在下面的鉴权块之前处理，否则未登录时会被 401 挡住。
   // 浏览器地址栏只有干净的 /login，token 不进历史 / 代理日志 / Referer。
-  if (ACCESS_TOKEN && url.pathname === '/login') {
-    const isSecure = /^https$/i.test(String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()) ||
-      !!(req.socket && req.socket.encrypted);
-    const cookieValue = `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}`;
-    if (req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(loginHtml());
-      return;
-    }
-    if (req.method === 'POST') {
-      Promise.resolve(readBody(req, 4096)).then((buf) => {
-        const supplied = new URLSearchParams(buf.toString()).get('token') || '';
-        if (supplied !== ACCESS_TOKEN) {
-          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-          res.end(loginHtml('令牌不正确，请重试'));
-          return;
-        }
-        res.writeHead(302, {
-          'Location': '/tv',
-          'Set-Cookie': cookieValue,
-          'Cache-Control': 'no-store',
-        });
-        res.end();
-      }).catch(() => {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('bad request');
-      });
-      return;
-    }
-  }
+  // 实现见 src/auth.js。
+  if (auth.handleLogin(req, res, url, readBody)) return;
 
   // 慢请求日志：超过 SLOW_LOG_MS（默认 2000ms）才打一行，方便发现卡顿来源
   const reqStart = Date.now();
@@ -1779,41 +1724,8 @@ const server = http.createServer((req, res) => {
 
   // 访问鉴权：设置 ACCESS_TOKEN 后，所有 HTTP 入口（TV/手机/API/流）都要带 token。
   // 本地回环豁免（方便健康检查 / 本机调试）；局域网 UDP 发现不走 HTTP，不受影响。
-  if (ACCESS_TOKEN) {
-    const remote = req.socket.remoteAddress || '';
-    const local = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    const qToken = url.searchParams.get('token');
-    const cookieToken = (() => {
-      const raw = req.headers.cookie || '';
-      const m = raw.match(/(?:^|;\s*)md_token=([^;]+)/);
-      try { return m ? decodeURIComponent(m[1]) : ''; } catch (_) { return ''; }
-    })();
-    const isSecureRequest = /^https$/i.test(String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()) ||
-      (req.socket && req.socket.encrypted);
-    const supplied = qToken || req.headers['x-access-token'] || cookieToken;
-    const cookieValue = `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${isSecureRequest ? '; Secure' : ''}`;
-    // 兼容旧用法：带 ?token= 进入后写 cookie。页面入口再 302 到去掉 token 的干净 URL，
-    // 避免 token 留在地址栏 / 历史 / Referer；API / 流等请求保持原样，不打断客户端调用。
-    if (qToken && qToken === ACCESS_TOKEN) {
-      if (['/', '/tv', '/m'].includes(url.pathname)) {
-        const clean = new URL(url.toString());
-        clean.searchParams.delete('token');
-        res.writeHead(302, {
-          'Location': clean.pathname + (clean.search || ''),
-          'Set-Cookie': cookieValue,
-          'Cache-Control': 'no-store',
-        });
-        res.end();
-        return;
-      }
-      res.setHeader('Set-Cookie', cookieValue);
-    }
-    if (!local && supplied !== ACCESS_TOKEN) {
-      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'unauthorized', hint: '加 ?token= 或 X-Access-Token 头' }));
-      return;
-    }
-  }
+  // 实现见 src/auth.js。
+  if (!auth.authorize(req, res, url)) return;
 
   // CORS 预检
   if (req.method === 'OPTIONS') {

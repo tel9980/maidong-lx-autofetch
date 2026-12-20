@@ -42,6 +42,9 @@ jobs:
             b=$(basename "$f")
             [ -f "src/$b" ] || cp "$f" "src/$b"
           done
+          # 手机端页面属于上游固定 commit，本仓库只做边界声明 + 冒烟校验；测试时补齐快照
+          mkdir -p web/m
+          [ -f web/m/index.html ] || cp /tmp/upstream/web/m/index.html web/m/index.html
           node --test test/*.test.js
 
       - name: Python syntax check + sync 单测

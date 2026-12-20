@@ -1,0 +1,42 @@
+# 麦动KTV Prometheus 告警规则示例
+# 用法见同目录 README.md。阈值按 NAS 上实际曲库/带宽调整，勿直接照搬。
+groups:
+  - name: maidong-ktv
+    rules:
+      - alert: MaidongHigh5xxRate
+        expr: |
+          sum(rate(maidong_errors_5xx_total[5m]))
+          / clamp_min(sum(rate(maidong_requests_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "麦动KTV 5xx 错误率超过 5%"
+          description: "当前 5xx 比例 {{ $value | humanizePercentage }}，已持续 5 分钟。查 /api/v1/health 与服务日志。"
+
+      - alert: MaidongDiskLow
+        expr: maidong_disk_free_bytes < 2 * 1024 * 1024 * 1024
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "麦动KTV 曲库卷剩余不足 2GB"
+          description: "曲库卷可用 {{ $value | humanizeBytes }}，已持续 10 分钟。优先清理本地缓存或扩卷。"
+
+      - alert: MaidongLiveConcurrentHigh
+        expr: maidong_live_active > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "麦动KTV 直播并发偏高"
+          description: "当前直播连接数 {{ $value }}，已持续 5 分钟。检查家人在看几路直播、上行带宽是否吃满。"
+
+      - alert: MaidongDownloadBacklog
+        expr: maidong_song_cache_pending > 50
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "麦动KTV 待缓存歌曲堆积"
+          description: "待缓存 {{ $value }} 首，已持续 15 分钟。检查 NAS 写入速度 / 上游音源是否变慢。"

@@ -109,6 +109,11 @@ test('smoke: 服务能启动，核心接口正常', async (t) => {
   const lib = await libRes.json();
   assert.ok(Array.isArray(lib.songs), 'library.songs 应为数组');
 
+  // 手机端 /m 页面来自上游固定 commit（本仓库不补丁），冒烟测试守住服务端路由不断裂
+  const mobileRes = await fetch(`${base}/m`);
+  assert.equal(mobileRes.status, 200, 'GET /m 应返回 200（手机端页面来自上游固定 commit）');
+  assert.match(await mobileRes.text(), /麦动KTV/, '/m 应返回手机端点歌页');
+
   const tsRes = await fetch(`${base}/api/v1/library/ts`);
   assert.equal(tsRes.status, 200);
   const ts = await tsRes.json();
