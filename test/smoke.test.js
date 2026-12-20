@@ -59,6 +59,8 @@ test('smoke: 服务能启动，核心接口正常', async (t) => {
       DATA_DIR: dataDir,
       MUSIC_DIR: musicDir,
       HLS_DIR: path.join(dataDir, 'hls'),
+      // 启动密钥必填（P0-2）；测试给一个固定随机串即可
+      LIVE_PROXY_SECRET: 'smoke-test-secret-not-for-production',
       // 不连外网：直播源指向一个必然拒绝的本地端口，LX 远程音源不配置
       LIVE_SOURCE_URL: 'http://127.0.0.1:9/live.m3u',
       LX_SOURCE_URL: '',
@@ -89,7 +91,13 @@ test('smoke: 服务能启动，核心接口正常', async (t) => {
   const liveRes = await fetch(`${base}/api/v1/health/live`);
   assert.equal(liveRes.status, 200);
   const live = await liveRes.json();
-  assert.equal(live.ok, true);
+  assert.equal(typeof live.ok, 'boolean', 'health/live.ok 应为布尔值（不假定恒 true）');
+  assert.equal(live.ok, false, '无直播源时 ok 应为 false');
+
+  const importNoToken = await fetch(`${base}/api/v1/lx/import`, {
+    method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: 'x'.repeat(64),
+  });
+  assert.ok([401, 503].includes(importNoToken.status), '无 token 导入应返回 401/503');
 
   const readyRes = await fetch(`${base}/api/v1/health/ready`);
   assert.ok(readyRes.status === 200 || readyRes.status === 503, 'ready 只应返回 200/503');

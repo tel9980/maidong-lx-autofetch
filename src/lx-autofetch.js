@@ -20,43 +20,16 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const { assertPublicUrl, fetchWithSafeRedirects, MAX_REDIRECTS } = require('./url-safety');
 
-function fetchText(urlStr, { timeout = 30000, maxBytes = 8 * 1024 * 1024 } = {}) {
-  return new Promise((resolve, reject) => {
-    let target;
-    try { target = new URL(urlStr); } catch (e) { return reject(new Error('URL 非法: ' + e.message)); }
-    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
-      return reject(new Error('不支持的协议: ' + target.protocol));
-    }
-    const lib = target.protocol === 'https:' ? https : http;
-    const req = lib.get(target, {
-      timeout,
-      headers: { 'User-Agent': 'maidong-ktv-lx-autofetch/1.0', Accept: 'application/javascript,text/plain,*/*' },
-    }, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume();
-        let next;
-        try { next = new URL(res.headers.location, target).toString(); } catch (_) { return reject(new Error('bad redirect')); }
-        return fetchText(next, { timeout, maxBytes }).then(resolve, reject);
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        return reject(new Error(`HTTP ${res.statusCode}`));
-      }
-      const chunks = [];
-      let size = 0;
-      let tooBig = false;
-      res.on('data', (c) => {
-        size += c.length;
-        if (size > maxBytes) { tooBig = true; req.destroy(new Error('脚本超过大小上限')); return; }
-        chunks.push(c);
-      });
-      res.on('end', () => { if (!tooBig) resolve(Buffer.concat(chunks).toString('utf8')); });
-      res.on('error', reject);
-    });
-    req.on('timeout', () => req.destroy(new Error('拉取超时')));
-    req.on('error', reject);
+async function fetchText(urlStr, { timeout = 30000, maxBytes = 8 * 1024 * 1024, maxRedirects = MAX_REDIRECTS } = {}) {
+  // 公网校验 + 协议校验 + 5 跳上限统一在 url-safety 实现（每一跳都复查 DNS）
+  const r = await fetchWithSafeRedirects(urlStr, {
+    timeout, maxBytes, maxRedirects,
+    headers: { 'User-Agent': 'maidong-ktv-lx-autofetch/1.0', Accept: 'application/javascript,text/plain,*/*' },
   });
+  if (r.statusCode !== 200) throw new Error(`HTTP ${r.statusCode}`);
+  return r.buffer.toString('utf8');
 }
 
 function looksLikeLxScript(text) {
@@ -109,7 +82,7 @@ function startLxAutoFetch({ sandbox, LX_DIR, persistLx, log = console }) {
   /** 并发去重：定时器、重试、启动加载撞在一起时复用同一个 in-flight Promise */
   function refresh() {
     if (inflight) return inflight;
-    inflight = doRefresh().finally(() => { inflight = null; });
+    inflight = doRefresh().finally(() => { inflight = null; }).catch((e) => { warn('[lx-autofetch] 未预期异常:', e.message); });
     return inflight;
   }
 
@@ -120,14 +93,22 @@ function startLxAutoFetch({ sandbox, LX_DIR, persistLx, log = console }) {
       if (!looksLikeLxScript(text)) throw new Error('拉取内容不像 LX 音源脚本');
       const r = await sandbox.load(text);
       if (!r.ok) throw new Error('脚本校验失败: ' + r.error);
-      persistLx(text);
-      fs.writeFileSync(statePath, JSON.stringify({
-        sourceUrl: url,
-        fetchedAt: new Date().toISOString(),
-        bytes: Buffer.byteLength(text),
-        name: r.name,
-        sources: Object.keys(r.sources || {}),
-      }, null, 2), 'utf8');
+      // script.js/meta.json 由 persistLx 原子落盘；statePath 同样先写 .tmp 再 rename，失败保留旧状态
+      const stateTmp = statePath + '.tmp';
+      try {
+        fs.writeFileSync(stateTmp, JSON.stringify({
+          sourceUrl: url,
+          fetchedAt: new Date().toISOString(),
+          bytes: Buffer.byteLength(text),
+          name: r.name,
+          sources: Object.keys(r.sources || {}),
+        }, null, 2), 'utf8');
+        persistLx(text);
+        fs.renameSync(stateTmp, statePath);
+      } catch (e) {
+        try { fs.unlinkSync(stateTmp); } catch (_) { /* ignore */ }
+        throw e;
+      }
       log(`[lx-autofetch] 已更新音源: ${r.name || ''} (${Object.keys(r.sources || {}).length} 源, ${(Buffer.byteLength(text) / 1024).toFixed(0)}KB) ← ${url}`);
       fails = 0; // 成功后重置退避
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; } // 成功后清掉残留的重试定时器

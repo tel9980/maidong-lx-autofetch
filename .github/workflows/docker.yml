@@ -87,19 +87,25 @@ jobs:
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
 
-      - name: Smoke test (启动容器并请求 /api/v1/health)
+      - name: Smoke test (启动容器并请求 health/ready)
         run: |
           set -e
           docker pull "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
           docker run -d --name smoke -p 18080:8080 \
+            -e LIVE_PROXY_SECRET=ci-smoke-test-secret \
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18080/api/v1/health | grep -q '"app":"maidong-ktv-server"'; then
-              echo "smoke ok"; docker rm -f smoke; exit 0
+              break
             fi
             sleep 2
           done
-          echo "health check failed"; docker logs smoke; docker rm -f smoke; exit 1
+          ready_code=$(curl -sS -o /tmp/smoke-ready.json -w '%{http_code}' http://127.0.0.1:18080/api/v1/health/ready || true)
+          if [ "$ready_code" != "200" ] && [ "$ready_code" != "503" ]; then
+            echo "ready check failed: HTTP $ready_code"; cat /tmp/smoke-ready.json; docker logs smoke; docker rm -f smoke; exit 1
+          fi
+          grep -q '"ready"' /tmp/smoke-ready.json
+          echo "smoke ok"; docker rm -f smoke
 
   build-sync:
     runs-on: ubuntu-latest

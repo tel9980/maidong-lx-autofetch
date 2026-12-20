@@ -1,7 +1,7 @@
 # maidong-ktv 音源自动拉取 + 电视直播（对接 tel9980/LunaTV-config）
 
 让 [Mrtangji/maidong-ktv](https://github.com/Mrtangji/maidong-ktv) 服务端启动时自己拉取
-[tel9980/LunaTV-config](https://github.com/tel9980/LunaTV-config) 每周更新的 `lx.js` 和 `live.m3u`，
+[tel9980/LunaTV-config](https://github.com/tel9980/LunaTV-config) 每天更新（北京时间）的 `lx.js` 和 `live.m3u`：`live.m3u` 05:00 更新，`lx.js` 05:30 更新，
 不再需要手动粘贴脚本。音源拉取后校验通过才替换（失败保留现有）；直播订阅解析成频道表，电视端多一个「📺 直播」入口。
 
 ## 🚀 小白上手：从头到尾照着做（Dockge 用户看这段就够了）
@@ -36,9 +36,13 @@ hostname -I
 
 1. 打开 Dockge → 点 **+ New Stack**，名字随便填，比如 `maidong`。
 2. 把本仓库 `docker-compose.yml` 文件里的**全部内容**复制进 Compose 输入框。
-3. 找到这一行，把后面的假密钥换成一串随便敲的字母数字（比如 `a1b2c3d4e5f6`）：
+3. 在 `.env`（或在 Dockge 的 Stack 环境变量里）设置随机签名密钥，生成方法：
+   ```bash
+   openssl rand -hex 16
+   ```
+   `docker-compose.yml` 已用 `${LIVE_PROXY_SECRET:?...}` 强制要求该变量，未设置时 compose 会直接报错：
    ```yaml
-   LIVE_PROXY_SECRET: "change-me-to-a-random-hex"   ← 改成 LIVE_PROXY_SECRET: "a1b2c3d4e5f6"
+   LIVE_PROXY_SECRET: "${LIVE_PROXY_SECRET:?请设置 LIVE_PROXY_SECRET 为随机串}"
    ```
 4. **建议**：把最下面 `volumes` 三行开头的 `./` 改成绝对路径（不写也行，相对路径默认以 Stack 目录为基准；两个服务都在同一份 compose 里，天然指向同一对目录）。例子（路径按你自己实际的改，不知道就先在主机上建好 `maidong/music`、`maidong/data`、`maidong/mv` 三个文件夹）：
    ```yaml
@@ -170,7 +174,7 @@ docker compose up -d
    `assets/app.js`，改样式/改脚本不用在同一个大文件里翻。
 - **访问鉴权支持 cookie**：带 `?token=` 打开一次后服务端写 cookie，CSS/JS/音频等子请求自动带上
    （原来只有页面 URL 带 token，子资源会被 401）。
-- **默认密钥警告**：`LIVE_PROXY_SECRET` 没设或还是 `change-me-to-a-random-hex` 时启动会打警告。
+- **默认密钥拒绝启动**：`LIVE_PROXY_SECRET` 没设或仍是 `change-me-to-a-random-hex` 时服务拒绝启动（打印 `openssl rand -hex 16` 指引）。
 - **可选非 root 运行**：设置 `PUID` / `PGID` 后容器降权运行（默认 root，兼容 NAS 上 root 属主的卷）。
 - **多架构镜像**：主镜像与 cloud189-sync 镜像都构建 `linux/amd64` + `linux/arm64`，ARM NAS 直接拉。
 - **镜像带版本号**：除 `latest` 外还会打 `v1.3.0` 标签（从 `server.js` 的 `VERSION` 读），方便回滚。
@@ -223,7 +227,9 @@ docker compose up -d
 |---|---|---|
 | `ACCESS_TOKEN` | 打开 HTTP 访问鉴权 | 空（关闭） |
 | `LX_RETRY_MAX` | 音源拉取失败指数退避重试次数 | `4` |
-| `LIVE_PROXY_SECRET` | 固定直播反代签名密钥（建议部署前设随机值） | 每次启动随机 |
+| `LIVE_PROXY_SECRET` | 固定直播反代签名密钥（必填，用 `openssl rand -hex 16` 生成） | 无（空值拒绝启动） |
+| `CORS_ALLOW_ORIGIN` | 配置后回显该 origin；默认不返回 CORS 头（同源访问无需配置） | 空 |
+| `LIVE_ALLOW_PRIVATE_HOSTS` | 直播源允许私网/内网地址（仍禁 169.254.169.254）；默认严格公网校验 | `false` |
 | `PUID` / `PGID` | 以指定 uid/gid 运行容器（非 root） | `0`（root） |
 | `MAX_CONCURRENT_DOWNLOADS` | 同时进行的「边下边存」代理下载上限（防多台电视同时点歌打满 CDN/磁盘） | `4` |
 | `DOWNLOAD_QUEUE_TIMEOUT` | 排队超过该毫秒数直接返回 503「下载队列繁忙」 | `30000` |
@@ -308,7 +314,7 @@ docker exec cloud189-sync tail -f /var/log/sync.log      # 看定时任务日志
 默认每天 03:00（北京时间）同步，改 `CRON` 环境变量即可。同步只补本地缺失的文件（`OVERWRITE=0`），
 不覆盖服务端已加工的曲库；要大小不一致就重下设 `OVERWRITE=1`。
 
-同步结果会写到 `data/sync-status.json`（`/api/v1/health` 的 `sync` 字段可看，超过 48 小时没更新会标 `stale`）。
+同步结果会写到 `data/sync-status.json`（`/api/v1/health` 的 `sync` 字段可看，超过 30 小时没更新会标 `stale`）。
 想让失败自动提醒，在 `.env`（或 `docker-compose.yml` 的 `cloud189-sync.environment`）里填 `SYNC_WEBHOOK_URL`（企业微信/钉钉/飞书机器人
 webhook 均可，失败必发，成功默认也发，设 `SYNC_WEBHOOK_ON_SUCCESS: "0"` 可只发失败）。
 注意：登录过期时同步会失败并触发通知，重新扫码登录即可（见「首次配置」）。
@@ -388,7 +394,7 @@ webhook 均可，失败必发，成功默认也发，设 `SYNC_WEBHOOK_ON_SUCCES
    - LX_REFRESH_HOURS=24
    - LIVE_SOURCE_URL=https://raw.githubusercontent.com/tel9980/LunaTV-config/main/live.m3u,https://hy.663.de5.net/live.m3u
    - LIVE_REFRESH_HOURS=24
-   - LIVE_PROXY_SECRET=换成一个随机字符串          # 固定反代签名密钥，避免重启后签名失效（可选但推荐）
+   - LIVE_PROXY_SECRET=换成一个随机字符串          # 必填：openssl rand -hex 16 生成，避免重启后签名失效
    ```
 
    前两个是 LX 音源地址（按顺序回退：GitHub 静态备份证书正常、内容权威；Cloudflare 在线导入地址备用）。
@@ -413,9 +419,8 @@ webhook 均可，失败必发，成功默认也发，设 `SYNC_WEBHOOK_ON_SUCCES
 - 电视端首页多一张「📺 直播」卡片，点击进入：顶部是分组选择条，中间是频道列表（每页 20 个，
   按遥控器方向键选台、Enter 播放），左侧小窗用 hls.js 播放。返回主页自动停播。
 - 播放走服务端反代 `/live/hls?url=<频道地址>`：只放行频道表内的 URL（防 SSRF），跟随上游 3xx
-  跳转（最多 5 次），并把 m3u8 里的相对分片 / KEY / MAP 地址改写成带 HMAC 签名的绝对代理地址，
-  这样第三方源用相对路径也能正常播。签名密钥可用环境变量 `LIVE_PROXY_SECRET` 固定（跨重启有效），
-  不设则每次启动随机生成。
+  跳转（最多 5 次，每跳复查 DNS/公网地址），并把 m3u8 里的相对分片 / KEY / MAP 地址改写成带 HMAC 签名的绝对代理地址，
+  这样第三方源用相对路径也能正常播。签名密钥必须用环境变量 `LIVE_PROXY_SECRET` 固定（跨重启有效）；未设置时服务拒绝启动。
 - 相关接口：`GET /api/v1/live/channels?group=央视&keyword=CCTV&limit=3000` 看频道表；
   `POST /api/v1/live/refresh` 手动强制刷新。
 - 说明：很多频道源是第三方公开 m3u8，稳定性取决于上游；个别台播不出来属正常，换一个即可。
@@ -429,8 +434,15 @@ webhook 均可，失败必发，成功默认也发，设 `SYNC_WEBHOOK_ON_SUCCES
 sh /你的路径/lx-refresh.sh
 ```
 
-脚本拉取 `lx.js` 后 POST 到 `/api/v1/lx/import` —— 这个接口本身就会 `sandbox.load()` 校验并
-持久化到 `/data/lx/script.js`，立即生效、不用重启容器。
+脚本拉取 `lx.js` 后 POST 到 `/api/v1/lx/import` —— 这个接口现在强制鉴权：需设置 `ACCESS_TOKEN`，
+脚本会读取同目录 `.env` 或环境变量里的 `ACCESS_TOKEN` 并加 `X-Access-Token` 头；接口本身还会
+`sandbox.load()` 校验并持久化到 `/data/lx/script.js`，立即生效、不用重启容器。未设置 `ACCESS_TOKEN`
+时导入接口返回 503（提示必须先设置 ACCESS_TOKEN）。
+
+## 生产环境镜像标签
+
+compose 默认用 `${IMAGE_TAG:-latest}` / `${SYNC_IMAGE_TAG:-latest}`；生产环境建议在 `.env` 固定
+`IMAGE_TAG`（例如 `v1.3.0`）而不是跟随 `latest`，避免上游发布后行为突变，回滚也只需改回旧标签。
 
 > 方案 B 依赖容器里的 `curl` 和 `python3`。若镜像里没有（node:22-alpine 默认没有 python3），
 > 用方案 A，或把脚本改成 node 版。

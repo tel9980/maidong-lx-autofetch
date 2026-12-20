@@ -35,10 +35,11 @@ services:
       DISCOVERY_PORT: "${DISCOVERY_PORT:-18888}"
       MUSIC_DIR: /music
       DATA_DIR: /data
-      # 固定签名密钥：局域网设备用 /live/hls 反代时必须设置（可用 openssl rand -hex 16 生成）
-      LIVE_PROXY_SECRET: "${LIVE_PROXY_SECRET:-change-me-to-a-random-hex}"
-      LX_REFRESH_HOURS: "6"
-      LIVE_REFRESH_HOURS: "24"
+      # 固定签名密钥：必填，未设置/默认占位值会拒绝启动（可用 openssl rand -hex 16 生成）
+      LIVE_PROXY_SECRET: "${LIVE_PROXY_SECRET:?请设置 LIVE_PROXY_SECRET 为随机串}"
+      # 刷新节拍可在 .env 中覆盖；默认 lx.js 每 6h、live.m3u 每 24h
+      LX_REFRESH_HOURS: "${LX_REFRESH_HOURS:-6}"
+      LIVE_REFRESH_HOURS: "${LIVE_REFRESH_HOURS:-24}"
       # 全局下载并发上限（server 代理缓存 / cache 自动缓存 / bulk 批量下载共用）
       DOWNLOAD_BUDGET: "${DOWNLOAD_BUDGET:-8}"
       # 落盘前要求的最小磁盘余量（MB）

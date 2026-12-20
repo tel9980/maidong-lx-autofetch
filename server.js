@@ -17,9 +17,43 @@ const dgram = require('dgram');
 const os = require('os');
 const zlib = require('zlib');
 
-// 进程级兜底：单条流/单个请求的异常不允许把整个服务带崩（只记录，继续服务）
-process.on('uncaughtException', (e) => { console.error('[uncaughtException]', e); });
-process.on('unhandledRejection', (e) => { console.error('[unhandledRejection]', e); });
+// 进程级兜底：单条流/单个请求的异常不允许把整个服务带崩（只记录，继续服务）。
+// 10 分钟内超过 5 次则主动退出，让 Docker 重启而不是带病长期运行。
+const FATAL_WINDOW_MS = 10 * 60 * 1000;
+const FATAL_MAX = 5;
+let fatalEvents = [];
+function onFatal(type, e) {
+  const now = Date.now();
+  fatalEvents = fatalEvents.filter((t) => now - t <= FATAL_WINDOW_MS);
+  fatalEvents.push(now);
+  console.error(`[${type}]`, e);
+  if (fatalEvents.length > FATAL_MAX) {
+    console.error(`[fatal] 10 分钟内 ${type} 等未捕获异常 ${fatalEvents.length} 次（>${FATAL_MAX}），进程退出以便重启恢复`);
+    process.exit(1);
+  }
+}
+process.on('uncaughtException', (e) => onFatal('uncaughtException', e));
+process.on('unhandledRejection', (e) => onFatal('unhandledRejection', e));
+
+const { assertPublicUrl, MAX_REDIRECTS } = require('./src/url-safety');
+
+// 直播/代下载仅允许公网地址；内网直播源可显式设 LIVE_ALLOW_PRIVATE_HOSTS=true。
+const LIVE_ALLOW_PRIVATE_HOSTS = /^(1|true|yes|on)$/i.test(String(process.env.LIVE_ALLOW_PRIVATE_HOSTS || ''));
+const LIVE_PROXY_SECRET = process.env.LIVE_PROXY_SECRET || '';
+if (!LIVE_PROXY_SECRET || LIVE_PROXY_SECRET === 'change-me-to-a-random-hex') {
+  console.error('❌ LIVE_PROXY_SECRET 未设置或仍是默认占位值，拒绝启动。');
+  console.error('   请生成一个随机串并写入 .env / docker-compose.yml，例如：openssl rand -hex 16');
+  process.exit(1);
+}
+function liveSign(u) {
+  return require('crypto').createHmac('sha256', LIVE_PROXY_SECRET).update(u).digest('hex').slice(0, 32);
+}
+
+// CORS：默认不返回通配头；配置 CORS_ALLOW_ORIGIN 时回显该 origin（同源请求无需 CORS）。
+const CORS_ALLOW_ORIGIN = process.env.CORS_ALLOW_ORIGIN || '';
+function corsHeaders() {
+  return CORS_ALLOW_ORIGIN ? { 'Access-Control-Allow-Origin': CORS_ALLOW_ORIGIN } : {};
+}
 
 const { LxSandbox } = require('./src/lx-sandbox');
 const kw = require('./src/kw');
@@ -60,9 +94,10 @@ const DISK_ALERT_INTERVAL_MS = Math.max(60_000, Number(process.env.DISK_ALERT_IN
 const diskState = { checkedAt: 0, freeMB: null, warn: false, warnAt: 0 };
 
 // ----- ffmpeg 可用性（启动时探测一次，供 /health 展示） -----
+const ffmpegBin = process.env.FFMPEG_BIN || 'ffmpeg';
 let ffmpegOk = false;
 try {
-  const r = require('child_process').spawnSync('ffmpeg', ['-version'], { timeout: 5000, stdio: 'ignore' });
+  const r = require('child_process').spawnSync(ffmpegBin, ['-version'], { timeout: 5000, stdio: 'ignore' });
   ffmpegOk = r.status === 0;
 } catch (_) { ffmpegOk = false; }
 
@@ -184,7 +219,9 @@ function readSyncStatus() {
     const st = fs.statSync(p);
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));
     const ageMin = Math.floor((Date.now() - st.mtimeMs) / 60000);
-    return { ...data, ageMinutes: ageMin, stale: ageMin > 60 * 48 };
+    const sync = { ...data, ageMinutes: ageMin, stale: ageMin > 30 * 60 };
+    if (sync.ok === false) console.error('[health] 云盘同步检查未通过，请检查 data/sync-status.json 与同步容器日志');
+    return sync;
   } catch (_) {
     return null; // 没跑过同步 / 文件损坏都当没有
   }
@@ -195,8 +232,22 @@ function readSyncStatus() {
 const sandbox = new LxSandbox();
 
 function persistLx(scriptText) {
-  fs.writeFileSync(path.join(LX_DIR, 'script.js'), scriptText, 'utf8');
-  fs.writeFileSync(path.join(LX_DIR, 'meta.json'), JSON.stringify(sandbox.currentInfo(), null, 2), 'utf8');
+  const metaObj = sandbox.currentInfo();
+  const scriptPath = path.join(LX_DIR, 'script.js');
+  const metaPath = path.join(LX_DIR, 'meta.json');
+  const tmpScript = scriptPath + '.tmp';
+  const tmpMeta = metaPath + '.tmp';
+  try {
+    fs.writeFileSync(tmpScript, scriptText, 'utf8');
+    fs.writeFileSync(tmpMeta, JSON.stringify(metaObj, null, 2), 'utf8');
+    fs.renameSync(tmpScript, scriptPath);
+    fs.renameSync(tmpMeta, metaPath);
+  } catch (e) {
+    // 失败时保留旧版本：清掉本次临时文件，不覆盖已存在的 script.js / meta.json
+    try { fs.unlinkSync(tmpScript); } catch (_) { /* ignore */ }
+    try { fs.unlinkSync(tmpMeta); } catch (_) { /* ignore */ }
+    throw e;
+  }
 }
 
 // ---------- 直播源（拉取 live.m3u + 定时刷新 + HLS 反代） ----------
@@ -281,6 +332,13 @@ try {
 } catch (_) { /* 没有就空 */ }
 let prefsTimer = null;
 let prefsDirty = false;
+// 字段级并发控制：客户端带 baseUpdatedAt 时与服务端不一致则 409，让客户端重取再提交。
+let prefsUpdatedAt = (() => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+    return raw && typeof raw.updatedAt === 'string' ? raw.updatedAt : '';
+  } catch (_) { return ''; }
+})();
 function cleanPrefsMap(obj, max) {
   const out = {};
   let n = 0;
@@ -306,7 +364,8 @@ async function flushPrefs() {
   prefsDirty = false;
   try {
     const tmp = PREFS_FILE + '.tmp';
-    await fs.promises.writeFile(tmp, JSON.stringify(prefs), 'utf8');
+    const payload = { ...prefs, updatedAt: prefsUpdatedAt };
+    await fs.promises.writeFile(tmp, JSON.stringify(payload), 'utf8');
     await fs.promises.rename(tmp, PREFS_FILE);
   } catch (e) {
     prefsDirty = true;
@@ -363,7 +422,7 @@ const hlsCache = new HlsCache(process.env.HLS_DIR || path.join(DATA_DIR, 'hls'))
 
 // 启动清理：上次异常退出（kill -9 / 断电 / OOM）遗留的 .part 半截文件，否则磁盘只增不减
 const PART_TTL_HOURS = Number(process.env.PART_TTL_HOURS || 6);
-async function cleanupStaleParts(rootDirs, maxAgeMs) {
+async function cleanupStaleParts(rootDirs, maxAgeMs, skip = new Set()) {
   let removed = 0;
   const walk = async (dir, depth) => {
     if (depth > 4) return;
@@ -373,6 +432,7 @@ async function cleanupStaleParts(rootDirs, maxAgeMs) {
       const p = path.join(dir, ent.name);
       if (ent.isDirectory()) { await walk(p, depth + 1); continue; }
       if (!ent.name.endsWith('.part')) continue;
+      if (skip.has(path.resolve(p))) continue; // 在途下载，绝不能删
       try {
         const st = await fs.promises.stat(p);
         if (Date.now() - st.mtimeMs > maxAgeMs) { await fs.promises.unlink(p); removed++; }
@@ -383,8 +443,9 @@ async function cleanupStaleParts(rootDirs, maxAgeMs) {
   if (removed) console.log(`[housekeeping] 清理遗留 .part 文件: ${removed} 个`);
   return removed;
 }
+const activeDownloads = new Set(); // 在途 .part 绝对路径，清理时跳过
 const PART_DIRS = [MUSIC_DIR, BULK_DIR, process.env.HLS_DIR || path.join(DATA_DIR, 'hls')];
-cleanupStaleParts(PART_DIRS, PART_TTL_HOURS * 3600 * 1000).catch(() => {});   // 后台跑，不阻塞启动
+cleanupStaleParts(PART_DIRS, PART_TTL_HOURS * 3600 * 1000, activeDownloads).catch(() => {});   // 后台跑，不阻塞启动
 
 /** 按 muse 编号找 MV 源文件：先查原编号名缓存（music/ts），再查批量下载的「歌手 - 歌名.ts」。 */
 async function findMvSource(no) {
@@ -421,7 +482,7 @@ function sendJson(res, code, obj) {
   const req = res.req;
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
+    ...corsHeaders(),
     Vary: 'Accept-Encoding',
   };
   if (body.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
@@ -441,14 +502,14 @@ function sendJsonCached(req, res, obj) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   const etag = etagFor(body.toString('utf8'));
   if (req && req.headers && req.headers['if-none-match'] === etag) {
-    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...corsHeaders() });
     return res.end();
   }
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     ETag: etag,
     'Cache-Control': 'no-cache',
-    'Access-Control-Allow-Origin': '*',
+    ...corsHeaders(),
     Vary: 'Accept-Encoding',
   };
   if (body.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
@@ -586,7 +647,7 @@ function serveMediaFile(req, res, filePath, filename, contentType = 'audio/mpeg'
       'Accept-Ranges': 'bytes',
       'Content-Type': contentType,
       'Cache-Control': 'no-cache',
-      'Access-Control-Allow-Origin': '*',
+      ...corsHeaders(),
     };
     if (filename) baseHeaders['Content-Disposition'] = `inline; filename*=UTF-8''${encodeURIComponent(filename)}`;
     if (!range) {
@@ -651,11 +712,21 @@ async function handleApi(req, res, url) {
 
   // ----- 健康 / 音源 -----
   if (p === '/api/v1/health/live' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, uptime: Math.floor(process.uptime()) });
+    const meta = liveSource.meta || {};
+    const refreshMs = Math.max(1, Number(process.env.LIVE_REFRESH_HOURS || 24)) * 3600 * 1000;
+    const ageMs = meta.fetchedAt ? Date.now() - new Date(meta.fetchedAt).getTime() : Infinity;
+    const channels = liveSource.channels.length;
+    const ok = !!meta.fetchedAt && ageMs < 2 * refreshMs && channels > 0;
+    const reason = !meta.fetchedAt ? '直播频道表从未拉取'
+      : !(ageMs < 2 * refreshMs) ? '直播频道表已超过 2×刷新周期未更新'
+      : channels <= 0 ? '直播频道数为 0' : undefined;
+    return sendJson(res, 200, { ok, reason, uptime: Math.floor(process.uptime()), fetchedAt: meta.fetchedAt, channels, refreshMs });
   }
   if (p === '/api/v1/health/ready' && req.method === 'GET') {
     const checks = await healthChecks();
-    const ready = checks.disk.ok && (checks.lx.ok || checks.kw.ok);
+    const ready = checks.disk.ok && (checks.lx.ok || checks.kw.ok) && checks.ffmpeg.ok;
+    if (!checks.ffmpeg.ok) console.warn('[ready] ffmpeg 不可用，readiness 置为未就绪');
+    if (!checks.live.ok) console.warn(`[ready] 直播源暂不可用（channels=${checks.live.channels}），不影响 ready`);
     return sendJson(res, ready ? 200 : 503, { ok: ready, ready, checks });
   }
   if (p === '/api/v1/health' && req.method === 'GET') {
@@ -701,6 +772,17 @@ async function handleApi(req, res, url) {
 
   // ----- LX 音源脚本管理 -----
   if (p === '/api/v1/lx/import' && req.method === 'POST') {
+    // 导入脚本会改变沙箱执行内容，必须显式鉴权；未配置 ACCESS_TOKEN 时直接拒绝。
+    if (!ACCESS_TOKEN) return sendJson(res, 503, { ok: false, error: '必须先设置 ACCESS_TOKEN 才能导入脚本' });
+    const cookieToken = (() => {
+      const raw = req.headers.cookie || '';
+      const m = raw.match(/(?:^|;\s*)md_token=([^;]+)/);
+      try { return m ? decodeURIComponent(m[1]) : ''; } catch (_) { return ''; }
+    })();
+    const supplied = req.headers['x-access-token'] || cookieToken || q.get('token');
+    const authenticated = supplied === ACCESS_TOKEN;
+    console.log(JSON.stringify({ at: new Date().toISOString(), event: 'lx/import', ip: req.socket.remoteAddress || 'unknown', bytes: Number(req.headers['content-length'] || 0), authenticated }));
+    if (!authenticated) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
     const body = await readBody(req);
     let script = null;
     const contentType = String(req.headers['content-type'] || '');
@@ -970,18 +1052,21 @@ async function handleApi(req, res, url) {
 
   // ----- 收藏 / 播放次数（服务端持久化，多设备共享） -----
   if (p === '/api/v1/prefs' && req.method === 'GET') {
-    return sendJson(res, 200, prefs);
+    return sendJson(res, 200, { ...prefs, updatedAt: prefsUpdatedAt });
   }
   if (p === '/api/v1/prefs' && req.method === 'POST') {
     const body = await readBody(req);
     let data;
     try { data = JSON.parse(body.toString('utf8')); } catch (_) { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-    if (data && typeof data === 'object') {
-      if (data.favs && typeof data.favs === 'object') prefs.favs = cleanPrefsMap(data.favs, 2000);
-      if (data.playCounts && typeof data.playCounts === 'object') prefs.playCounts = cleanPrefsMap(data.playCounts, 5000);
-      savePrefsSoon();
+    if (!data || typeof data !== 'object') return sendJson(res, 400, { error: '参数无效' });
+    if (data.baseUpdatedAt && data.baseUpdatedAt !== prefsUpdatedAt) {
+      return sendJson(res, 409, { error: 'prefs 已被其他设备更新，请重试', updatedAt: prefsUpdatedAt, prefs: { ...prefs, updatedAt: prefsUpdatedAt } });
     }
-    return sendJson(res, 200, { ok: true });
+    if (data.favs && typeof data.favs === 'object') prefs.favs = cleanPrefsMap(data.favs, 2000);
+    if (data.playCounts && typeof data.playCounts === 'object') prefs.playCounts = cleanPrefsMap(data.playCounts, 5000);
+    prefsUpdatedAt = new Date().toISOString();
+    savePrefsSoon();
+    return sendJson(res, 200, { ok: true, updatedAt: prefsUpdatedAt });
   }
 
   // ----- 队列实时推送（SSE）：电视端用 EventSource 订阅，比 5 秒轮询更及时也更省 -----
@@ -990,7 +1075,7 @@ async function handleApi(req, res, url) {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': '*',
+      ...corsHeaders(),
     });
     res.write('retry: 3000\n\n');
     const send = (ev, payload) => {
@@ -1035,7 +1120,7 @@ function handleStream(req, res, url) {
       res.writeHead(503, {
         'Retry-After': '5',
         'Content-Type': 'application/json; charset=utf-8',
-        'Access-Control-Allow-Origin': '*',
+        ...corsHeaders(),
       });
       res.end(JSON.stringify({ error: '歌曲正在缓存，暂不支持拖动进度，请稍后重试' }));
       return;
@@ -1087,6 +1172,8 @@ async function proxyAndCache(remoteUrl, res, opts = {}) {
   }
   await downloadSem.acquire(queueTimeout);
   try {
+    // 每一跳（包括入口）都做公网校验，跳转后不复查私网是典型 SSRF 绕过。
+    await assertPublicUrl(remoteUrl, { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS });
     return await proxyAndCacheInner(remoteUrl, res, opts);
   } finally {
     downloadSem.release();
@@ -1096,10 +1183,17 @@ async function proxyAndCache(remoteUrl, res, opts = {}) {
 function proxyAndCacheInner(remoteUrl, res, opts = {}) {
   return new Promise((resolve, reject) => {
     const targetPath = opts.targetPath;
-    const doGet = (u, redirectsLeft) => {
+    const doGet = async (u, redirectsLeft) => {
       let target_;
+      // URL 语法/协议先行校验；公网校验在 proxyAndCache 入口与每次跳转前做（异步）
       try { target_ = new URL(u); } catch (e) { return reject(new Error('invalid url')); }
-      const lib = target_.protocol === 'https:' ? require('https') : http;
+      if (target_.protocol !== 'http:' && target_.protocol !== 'https:') return reject(new Error('unsupported protocol'));
+      // 每一跳都重新解析 DNS 并检查私网，防 DNS rebinding / 跳转到内网
+      try { await assertPublicUrl(u, { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS }); } catch (e) { return reject(e); }
+      const lib = target_.protocol === 'https:' ? https : http;
+      const partPath = targetPath ? `${targetPath}.part` : null;
+      if (partPath) activeDownloads.add(path.resolve(partPath));
+      const removeActive = () => { if (partPath) activeDownloads.delete(path.resolve(partPath)); };
       const up = lib.request({
         hostname: target_.hostname,
         port: target_.port || (target_.protocol === 'https:' ? 443 : 80),
@@ -1111,12 +1205,19 @@ function proxyAndCacheInner(remoteUrl, res, opts = {}) {
         try {
         if (upRes.statusCode >= 300 && upRes.statusCode < 400 && upRes.headers.location && redirectsLeft > 0) {
           upRes.resume();
+          removeActive();
           let next;
           try { next = new URL(upRes.headers.location, target_).toString(); } catch (_) { return reject(new Error('bad redirect')); }
-          return doGet(next, redirectsLeft - 1);
+          return doGet(next, redirectsLeft - 1).catch(reject);
+        }
+        if (upRes.statusCode >= 300 && upRes.statusCode < 400 && upRes.headers.location) {
+          upRes.resume();
+          removeActive();
+          return reject(new Error('重定向次数过多'));
         }
         if (upRes.statusCode !== 200) {
           upRes.resume();
+          removeActive();
           return reject(new Error(`上游 HTTP ${upRes.statusCode}`));
         }
         const out = targetPath ? fs.createWriteStream(`${targetPath}.part`) : null;
@@ -1125,7 +1226,7 @@ function proxyAndCacheInner(remoteUrl, res, opts = {}) {
             'Accept-Ranges': 'bytes',
             'Content-Type': opts.contentType || 'application/octet-stream',
             'Cache-Control': 'no-cache',
-            'Access-Control-Allow-Origin': '*',
+            ...corsHeaders(),
           };
           const len = parseInt(upRes.headers['content-length'] || '', 10);
           if (Number.isFinite(len) && len > 0) headers['Content-Length'] = len;
@@ -1172,6 +1273,7 @@ function proxyAndCacheInner(remoteUrl, res, opts = {}) {
         function afterWrite(err) {
           if (writeDone) return;
           writeDone = true;
+          removeActive();
           if (err) {
             if (out) { try { fs.unlinkSync(`${targetPath}.part`); } catch (_) { /* ignore */ } }
             if (!clientGone && !res.destroyed) { try { res.destroy(); } catch (_) { /* ignore */ } }
@@ -1204,10 +1306,10 @@ function proxyAndCacheInner(remoteUrl, res, opts = {}) {
         }
       });
       up.on('timeout', () => up.destroy(new Error('上游超时')));
-      up.on('error', reject);
+      up.on('error', (e) => { removeActive(); reject(e); });
       up.end();
     };
-    doGet(remoteUrl, 5);
+    doGet(remoteUrl, MAX_REDIRECTS).catch(reject);
   });
 }
 
@@ -1300,6 +1402,8 @@ async function handleTs(req, res, filename, query) {
   if (!/^https?:\/\//.test(src)) {
     return sendJson(res, 404, { error: 'NAS 未缓存该歌曲，且缺少 src 源地址' });
   }
+  try { await assertPublicUrl(src, { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS }); }
+  catch (e) { return sendJson(res, 403, { error: 'src 地址不被允许: ' + e.message }); }
 
   // 并发去重：同文件已在下载中 → 等它完成后从缓存服务
   const inflight = tsInflight.get(filename);
@@ -1332,11 +1436,6 @@ async function handleTs(req, res, filename, query) {
 }
 
 /** ---------- 直播 HLS 安全反代 ---------- */
-const LIVE_PROXY_SECRET = process.env.LIVE_PROXY_SECRET || require('crypto').randomBytes(16).toString('hex');
-const LIVE_PROXY_SECRET_IS_DEFAULT = !process.env.LIVE_PROXY_SECRET || process.env.LIVE_PROXY_SECRET === 'change-me-to-a-random-hex';
-function liveSign(u) {
-  return require('crypto').createHmac('sha256', LIVE_PROXY_SECRET).update(u).digest('hex').slice(0, 32);
-}
 function liveProxyUrl(u, host) {
   return 'http://' + host + '/live/hls?url=' + encodeURIComponent(u) + '&sig=' + liveSign(u);
 }
@@ -1361,11 +1460,20 @@ function liveIpRelease(ip) {
 /**
  * 直播反代：白名单 or 有效签名才放行；跟随 3xx；m3u8 改写相对分片为代理地址，TS 流式转发。
  */
-function handleLiveHls(req, res, upstream, sig) {
-  if (!upstream || (!liveSource.isAllowed(upstream) && (!sig || sig !== liveSign(upstream)))) {
-    return sendJson(res, 403, { error: '频道不在允许的直播源列表内' });
-  }
+async function handleLiveHls(req, res, upstreamInput, sig) {
   const ip = req.socket.remoteAddress || 'unknown';
+  let upstream;
+  try {
+    upstream = String(upstreamInput || '');
+    // 白名单/签名只校验首请求；每一跳（含首请求）都必须做公网校验
+    await assertPublicUrl(upstream, { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS });
+    if (!liveSource.isAllowed(upstream) && (!sig || sig !== liveSign(upstream))) {
+      return sendJson(res, 403, { error: '频道不在允许的直播源列表内' });
+    }
+    upstream = new URL(upstream).toString();
+  } catch (e) {
+    return sendJson(res, 403, { error: '直播源地址不被允许: ' + e.message });
+  }
   if (!liveIpAcquire(ip)) return sendJson(res, 429, { error: '直播并发过多，请稍后再试' });
   metrics.liveActive++;
   let released = false;
@@ -1389,18 +1497,21 @@ function handleLiveHls(req, res, upstream, sig) {
     });
     let redirects = 0;
     const host = req.headers.host || 'localhost';
-    const fetchUrl = (target) => {
+    const fetchUrl = async (target) => {
       if (closed) return done();
       let u;
       try { u = new URL(target); } catch (e) { return fail(new Error('invalid url')); }
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return fail(new Error('unsupported protocol'));
-      if (++redirects > 6) return fail(new Error('重定向次数过多'));
+      // 每跳重新 DNS 解析并校验公网地址；跳过私网仅在 LIVE_ALLOW_PRIVATE_HOSTS=true 时生效
+      try { await assertPublicUrl(u.toString(), { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS }); }
+      catch (e) { return fail(new Error('直播源地址不被允许: ' + e.message)); }
+      if (++redirects > MAX_REDIRECTS) return fail(new Error('重定向次数过多'));
       const isSeg = /\.(ts|m4s)$/i.test(u.pathname);
       if (isSeg) {
         const hit = liveSegGet(u.toString());
         if (hit) {
           if (closed) return done();
-          res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Type': hit.ct || 'video/mp2t', 'Cache-Control': 'no-cache' });
+          res.writeHead(200, { ...corsHeaders(), 'Content-Type': hit.ct || 'video/mp2t', 'Cache-Control': 'no-cache' });
           res.end(hit.buf);
           return done();
         }
@@ -1417,12 +1528,12 @@ function handleLiveHls(req, res, upstream, sig) {
           upRes.resume();
           let next;
           try { next = new URL(upRes.headers.location, u).toString(); } catch (e) { return fail(new Error('bad redirect')); }
-          return fetchUrl(next);
+          return fetchUrl(next).catch(fail);
         }
         if (upRes.statusCode !== 200) { upRes.resume(); return fail(new Error('上游 HTTP ' + upRes.statusCode)); }
         const ct = String(upRes.headers['content-type'] || '');
         const isPlaylist = u.pathname.toLowerCase().endsWith('.m3u8') || ct.includes('mpegurl') || ct.includes('m3u8');
-        const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-cache' };
+        const headers = { ...corsHeaders(), 'Cache-Control': 'no-cache' };
         if (isPlaylist) {
           const chunks = []; let size = 0;
           upRes.on('data', (c) => {
@@ -1468,7 +1579,7 @@ function handleLiveHls(req, res, upstream, sig) {
       up.on('error', fail);
       up.end();
     };
-    fetchUrl(upstream);
+    fetchUrl(upstream).catch(fail);
   });
 }
 
@@ -1522,10 +1633,12 @@ const server = http.createServer((req, res) => {
       const m = raw.match(/(?:^|;\s*)md_token=([^;]+)/);
       try { return m ? decodeURIComponent(m[1]) : ''; } catch (_) { return ''; }
     })();
+    const isSecureRequest = /^https$/i.test(String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()) ||
+      (req.socket && req.socket.encrypted);
     const supplied = qToken || req.headers['x-access-token'] || cookieToken;
     // 首次带 ?token= 进入后写 cookie，后续 CSS/JS/音频等子请求自动带上，不用每个 URL 拼 token
     if (qToken && qToken === ACCESS_TOKEN) {
-      res.setHeader('Set-Cookie', `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; SameSite=Lax`);
+      res.setHeader('Set-Cookie', `md_token=${encodeURIComponent(ACCESS_TOKEN)}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${isSecureRequest ? '; Secure' : ''}`);
     }
     if (!local && supplied !== ACCESS_TOKEN) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1537,7 +1650,7 @@ const server = http.createServer((req, res) => {
   // CORS 预检
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
+      ...corsHeaders(),
       'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type,X-Access-Token',
     });
@@ -1600,9 +1713,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`  电视端: http://<NAS_IP>:${PORT}/tv   手机端: http://<NAS_IP>:${PORT}/m`);
   console.log(`  曲库卷: ${MUSIC_DIR}   数据卷: ${DATA_DIR}`);
   if (ACCESS_TOKEN) console.log(`  访问鉴权: 已开启（?token= 或 X-Access-Token）`);
-  if (LIVE_PROXY_SECRET_IS_DEFAULT) {
-    console.warn('  ⚠ LIVE_PROXY_SECRET 未设置或仍是默认占位值：直播 HLS 链接签名可被预测，请改成随机串（如 openssl rand -hex 16）');
-  }
+  console.log(`  直播签名密钥: 已配置（请勿使用默认占位值）`);
 });
 
 // ---------- 健康检查细节 / 磁盘水位 / 备份 / Prometheus 指标 ----------
@@ -1611,9 +1722,19 @@ async function healthChecks() {
   const freeMB = free === null ? null : Math.floor(free / 1048576);
   const diskOk = freeMB === null || freeMB >= DISK_WARN_MB;
   const kwOk = !!stats.kwLastOkAt && (Date.now() - stats.kwLastOkAt) < 10 * 60 * 1000;
+  let ffmpegOk = false;
+  try {
+    const { spawnSync } = require('child_process');
+    const r = spawnSync(ffmpegBin, ['-version'], { timeout: 5000, stdio: 'ignore' });
+    ffmpegOk = r.status === 0 && !r.error;
+  } catch (_) { /* ffmpeg 不可用 → ready 仍可为 true（仅告警） */ }
+  const liveMeta = liveSource.meta || {};
+  const liveRefreshMs = Math.max(1, Number(process.env.LIVE_REFRESH_HOURS || 24)) * 3600 * 1000;
+  const liveOk = !!liveMeta.fetchedAt && (Date.now() - new Date(liveMeta.fetchedAt).getTime()) < 2 * liveRefreshMs && liveSource.channels.length > 0;
   return {
-    disk: { ok: diskOk, freeMB, warnMB: DISK_WARN_MB },
     ffmpeg: { ok: ffmpegOk },
+    live: { ok: liveOk, channels: liveSource.channels.length, fetchedAt: liveMeta.fetchedAt },
+    disk: { ok: diskOk, freeMB, warnMB: DISK_WARN_MB },
     lx: { ok: !!sandbox.ready },
     kw: { ok: kwOk, lastOkAt: stats.kwLastOkAt ? new Date(stats.kwLastOkAt).toISOString() : null },
     dataDir: { ok: fs.existsSync(DATA_DIR) },
@@ -1742,7 +1863,7 @@ setInterval(() => {
 }, 10 * 60 * 1000).unref?.();
 
 setInterval(() => {
-  cleanupStaleParts(PART_DIRS, PART_TTL_HOURS * 3600 * 1000).catch(() => {});
+  cleanupStaleParts(PART_DIRS, PART_TTL_HOURS * 3600 * 1000, activeDownloads).catch(() => {});
 }, 60 * 60 * 1000).unref?.();
 
 // ---------- 优雅退出：收到 SIGTERM/SIGINT 后停新连接、等在途请求收尾、清 .part ----------
@@ -1762,7 +1883,7 @@ async function shutdown(signal) {
   }, Number(process.env.SHUTDOWN_TIMEOUT_MS || 10000));
   if (force.unref) force.unref();
   server.close(async () => {
-    try { await cleanupStaleParts(PART_DIRS, 0); } catch (_) {}
+    try { await cleanupStaleParts(PART_DIRS, 0, activeDownloads); } catch (_) {}
     try { await queue.flush(); } catch (_) {}
     try { await flushPrefs(); } catch (_) {}
     try { await cache.close(); } catch (_) {}

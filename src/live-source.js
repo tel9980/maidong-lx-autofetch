@@ -16,6 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const { assertPublicUrl, fetchWithSafeRedirects, MAX_REDIRECTS } = require('./url-safety');
 
 const DEFAULT_URL = 'https://raw.githubusercontent.com/tel9980/LunaTV-config/main/live.m3u,https://hy.663.de5.net/live.m3u';
 
@@ -59,40 +60,16 @@ function parseM3U(text) {
   return channels;
 }
 
-function fetchViaModule(url, timeout, maxBytes) {
-  return new Promise((resolve, reject) => {
-    let u;
-    try { u = new URL(url); } catch (e) { return reject(e); }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('unsupported protocol'));
-    const lib = u.protocol === 'https:' ? https : http;
-    const req = lib.request({
-      hostname: u.hostname,
-      port: u.port || undefined,
-      path: u.pathname + u.search,
-      method: 'GET',
-      headers: { 'User-Agent': 'MaidongKTV-Live/1.0', Accept: 'text/plain,*/*' },
-      timeout,
-    }, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume();
-        try { return resolve(fetchViaModule(new URL(res.headers.location, u).toString(), timeout, maxBytes)); }
-        catch (e) { return reject(e); }
-      }
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error('上游 HTTP ' + res.statusCode)); }
-      const chunks = [];
-      let size = 0;
-      res.on('data', (c) => {
-        size += c.length;
-        if (size > maxBytes) { req.destroy(new Error('订阅文件过大')); return; }
-        chunks.push(c);
-      });
-      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      res.on('error', reject);
-    });
-    req.on('timeout', () => req.destroy(new Error('拉取超时')));
-    req.on('error', reject);
-    req.end();
+async function fetchViaModule(url, timeout, maxBytes) {
+  // LIVE_SOURCE_URL 常是用户自建内网订阅：默认允许私网（但仍禁 169.254.169.254），
+  // 每跳协议校验 + 5 跳上限 + 公网/私网检查统一由 url-safety 处理。
+  const allowPrivate = !/^(0|false|no|off)$/i.test(String(process.env.LIVE_ALLOW_PRIVATE_HOSTS || ''));
+  const r = await fetchWithSafeRedirects(url, {
+    timeout, maxBytes, maxRedirects: MAX_REDIRECTS, allowPrivate,
+    headers: { 'User-Agent': 'MaidongKTV-Live/1.0', Accept: 'text/plain,*/*' },
   });
+  if (r.statusCode !== 200) throw new Error('上游 HTTP ' + r.statusCode);
+  return r.buffer.toString('utf8');
 }
 
 async function fetchText(url, timeout, maxBytes) {

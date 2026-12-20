@@ -16,6 +16,7 @@ const https = require('https');
 const { URL } = require('url');
 const dlBudget = require('./dl-budget');
 const { checkFreeSpace } = require('./server-utils');
+const { assertPublicUrl, MAX_REDIRECTS } = require('./url-safety');
 
 const DOWNLOAD_CONCURRENCY = 2;
 // 落盘前要求的最小磁盘余量（MB），不足则本次下载失败，避免把盘写满
@@ -302,8 +303,12 @@ class LibraryCache {
 
     await this._fetchToFile(url, path.join(this.musicDir, file));
 
+    // 歌词走与音频一致的唯一文件名，避免同歌手/歌名的不同版本互相覆盖，并写入索引
+    let lrcFile = null;
     if (lrcText) {
-      try { fs.writeFileSync(path.join(this.musicDir, `${base}.lrc`), lrcText, 'utf8'); } catch (_) { /* ignore */ }
+      const candidate = this._uniqueFile(`${base}.lrc`);
+      try { fs.writeFileSync(path.join(this.musicDir, candidate), lrcText, 'utf8'); lrcFile = candidate; }
+      catch (_) { this._reservedFiles.delete(candidate); }
     }
 
     const stat = fs.statSync(path.join(this.musicDir, file));
@@ -318,13 +323,14 @@ class LibraryCache {
       pic: song.pic || '',
       quality: song.quality || '128k',
       file,
-      lrc: lrcText ? `${base}.lrc` : null,
+      lrc: lrcFile,
       size: stat.size,
       cachedAt: new Date().toISOString(),
     };
     delete this.failed[song.songId];
     this._save();
     } finally {
+      if (lrcFile) this._reservedFiles.delete(lrcFile);
       this._reservedFiles.delete(file);
     }
   }
@@ -365,9 +371,12 @@ class LibraryCache {
         settled = true;
         reject(err);
       };
-      const doGet = (targetUrl, redirectsLeft) => {
+      const doGet = async (targetUrl, redirectsLeft) => {
         let target_;
         try { target_ = new URL(targetUrl); } catch (e) { return fail(new Error('invalid url')); }
+        if (target_.protocol !== 'http:' && target_.protocol !== 'https:') return fail(new Error('unsupported protocol'));
+        // 每一跳都做 DNS 重解析与公网校验，5 跳上限
+        try { await assertPublicUrl(targetUrl); } catch (e) { return fail(e); }
         const lib = target_.protocol === 'https:' ? https : http;
         const req = lib.request({
           hostname: target_.hostname,
@@ -384,7 +393,11 @@ class LibraryCache {
             res.resume();
             let next;
             try { next = new URL(res.headers.location, target_).toString(); } catch (_) { return fail(new Error('bad redirect')); }
-            return doGet(next, redirectsLeft - 1);
+            return doGet(next, redirectsLeft - 1).catch(fail);
+          }
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume();
+            return fail(new Error('重定向次数过多'));
           }
           if (res.statusCode !== 200) {
             res.resume();
@@ -418,7 +431,7 @@ class LibraryCache {
         req.on('error', fail);
         req.end();
       };
-      doGet(url, 5);
+      doGet(url, MAX_REDIRECTS).catch(fail);
     });
   }
 
