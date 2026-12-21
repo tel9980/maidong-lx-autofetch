@@ -21,6 +21,9 @@ FROM node:22.13.1-alpine3.21
 
 WORKDIR /app
 
+# server.js 用 require('./package.json').version 作为版本单一真源，必须把本仓库的 package.json 带进镜像
+COPY package.json ./package.json
+
 # 从上游阶段拿完整运行所需源码（src/ + web/；server.js 用本仓库补丁版覆盖）
 COPY --from=upstream /upstream/src ./src
 COPY --from=upstream /upstream/web ./web
@@ -36,6 +39,7 @@ COPY src/dl-budget.js ./src/dl-budget.js
 COPY src/cache.js ./src/cache.js
 COPY src/url-safety.js ./src/url-safety.js
 COPY src/bulk.js ./src/bulk.js
+COPY src/db-backup.js ./src/db-backup.js
 COPY src/muse-rank.js ./src/muse-rank.js
 COPY src/queue.js ./src/queue.js
 COPY src/cache-lru.js ./src/cache-lru.js
