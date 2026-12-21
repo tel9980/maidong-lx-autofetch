@@ -14,12 +14,19 @@ const api = (p, opt = {}) => fetchTimeout(withToken(p), opt).then(async (r) => {
   return j;
 });
 // 统一请求超时：NAS 卡住时不要让「加载中」永久停留（老人以为死机）。
+// 老电视 WebView 可能没有 AbortController / Promise.finally，做能力检测降级，不让整个 app 崩。
 const REQUEST_TIMEOUT_MS = 8000;
 function fetchTimeout(url, opt = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
-  const signal = opt.signal ? opt.signal : ctrl.signal;
-  return fetch(url, { ...opt, signal }).finally(() => clearTimeout(timer));
+  const canAbort = typeof AbortController !== 'undefined';
+  const ctrl = canAbort ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS) : null;
+  const finalOpts = Object.assign({}, opt, ctrl ? { signal: opt.signal || ctrl.signal } : {});
+  const p = fetch(url, finalOpts);
+  const clear = () => { if (timer) clearTimeout(timer); };
+  return typeof p.finally === 'function' ? p.finally(clear) : p.then(
+    (r) => { clear(); return r; },
+    (e) => { clear(); throw e; },
+  );
 }
 // 带 ETag 的轮询请求：服务端返回 304 时直接用上次的数据，省流量也省服务端序列化
 const apiCache = new Map();
@@ -862,7 +869,8 @@ function withFocusRestore(containerSel, fn) {
   if (!key || !container) return;
   const rows = [...container.querySelectorAll('[data-fkey]')].filter(isVisible);
   const match = rows.find((e) => e.dataset.fkey === key);
-  (match || rows[0] || null)?.focus();
+  const target = match || rows[0] || null;
+  if (target) target.focus(); // 不用 ?. 可选链，兼容老电视 WebView（Chrome <80）
 }
 
 // ---------- 遥控器方向键：几何最近邻导航 ----------
