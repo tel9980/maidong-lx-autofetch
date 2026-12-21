@@ -42,19 +42,46 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      # 用 debug 变体：自动生成的 debug keystore 签名，可直接装到电视。
-      # release 变体在本项目里 isMinifyEnabled=false，与 debug 功能一致，但没有签名配置会产出 unsigned APK。
+      # 正式签名：从 Secrets 解出 keystore。未配置 secrets 时回退 debug 签名（fork 仍可构建）。
+      - name: Prepare release keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/maidong-release.jks"
+            echo "path=$RUNNER_TEMP/maidong-release.jks" >> "$GITHUB_OUTPUT"
+            echo "release=1" >> "$GITHUB_OUTPUT"
+            echo "Using release signing"
+          else
+            echo "release=0" >> "$GITHUB_OUTPUT"
+            echo "No keystore secret, falling back to debug signing"
+          fi
+
       - name: Build APK
         # versionCode / versionName 跟随 CI 运行号递增，装新版时系统才会覆盖升级
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           VERSION_CODE=$((100 + ${{ github.run_number }}))
           VERSION_NAME="1.0.${{ github.run_number }}"
           echo "versionCode=$VERSION_CODE versionName=$VERSION_NAME"
-          gradle -p android-tv assembleDebug --no-daemon \
+          if [ "${{ steps.keystore.outputs.release }}" = "1" ]; then
+            TASK=assembleRelease
+            OUT=android-tv/app/build/outputs/apk/release/app-release.apk
+          else
+            TASK=assembleDebug
+            OUT=android-tv/app/build/outputs/apk/debug/app-debug.apk
+          fi
+          gradle -p android-tv "$TASK" --no-daemon \
             -PappVersionCode=$VERSION_CODE -PappVersionName=$VERSION_NAME
+          echo "$OUT" > "$RUNNER_TEMP/apk_path"
 
       - name: Rename APK
-        run: cp android-tv/app/build/outputs/apk/debug/app-debug.apk maidong-ktv-tv.apk
+        run: cp "$(cat "$RUNNER_TEMP/apk_path")" maidong-ktv-tv.apk
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2

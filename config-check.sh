@@ -47,7 +47,36 @@ else
   pass "用户文档无陈旧版本号"
 fi
 
-# 5. 端口约定一致（compose 默认端口出现在 README）
+# 5. 版本号单一真源：server.js 必须从 package.json 读，不得硬编码
+if grep -qE "^const VERSION = require\('\./package\.json'\)\.version" server.js; then
+  pass "server.js 版本号从 package.json 读取（单一真源）"
+else
+  fail "server.js 仍硬编码 VERSION，应改为 require('./package.json').version"
+fi
+pkg_ver=$(grep -oE '"version": *"[^"]+"' package.json | head -1 | cut -d'"' -f4)
+if [ -n "$pkg_ver" ] && grep -q "v${pkg_ver}" README.md; then
+  pass "README 版本号与 package.json 一致: $pkg_ver"
+else
+  fail "README 未标注与 package.json 一致的版本号 v$pkg_ver"
+fi
+if grep -q "require('./package.json').version" .github/workflows/docker.yml; then
+  pass "docker.yml 从 package.json 读版本（与 server.js 同源）"
+else
+  fail "docker.yml 仍从 server.js 提取版本，应改为 package.json"
+fi
+
+# 6. CHANGELOG 每个版本块内不应有重复的 ### Fixed 标题
+changelog_dup=$(awk '
+  /^## / { section=$0; delete seen }
+  /^### Fixed/ { if (seen[section]++) print section }
+' CHANGELOG.md)
+if [ -n "$changelog_dup" ]; then
+  fail "CHANGELOG.md 版本块内存在重复 ### Fixed:$changelog_dup"
+else
+  pass "CHANGELOG.md 无重复 ### Fixed 标题"
+fi
+
+# 7. 端口约定一致（compose 默认端口出现在 README）
 if grep -q '8080' docker-compose.yml && grep -q '8080' README.md; then
   pass "端口 8080 约定一致"
 else

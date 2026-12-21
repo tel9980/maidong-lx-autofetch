@@ -16,7 +16,7 @@
 | `maidong_live_active` | 直播连接数 |
 | `maidong_uptime_seconds` | 进程运行时长 |
 | `maidong_disk_free_bytes` | 曲库卷剩余字节（找不到挂载卷时不输出） |
-| `maidong_cache_bytes / max_bytes` | 本地缓存占用 / 上限（缓存未启用时不输出） |
+| `maidong_cache_bytes / maidong_cache_max_bytes` | 本地缓存占用 / 上限（缓存未启用时不输出） |
 
 > 如果设了 `ACCESS_TOKEN`，`/metrics` 同样要鉴权。Prometheus 侧推荐用 `params: token: ['<ACCESS_TOKEN>']`（对应本服务的 `?token=` 入口），**注意保护 prometheus.yml 文件权限**；或把 Prometheus 放在本机回环，由回环豁免直接抓。不要关闭/target 裸奔在公网。
 

@@ -127,7 +127,17 @@ class BulkDownloader {
   }
 
   _saveState() {
-    try { fs.writeFileSync(this.statePath, JSON.stringify(this.state)); } catch (_) {}
+    try {
+      fs.writeFileSync(this.statePath, JSON.stringify(this.state));
+    } catch (e) {
+      // 以前这里空 catch，进度写失败被静默吞掉：磁盘满/只读时用户以为在续跑，实际重启后全丢。
+      // 节流：同一错误每 60s 只打一次，避免批量下载时刷屏。
+      const now = Date.now();
+      if (!this._lastSaveErrAt || now - this._lastSaveErrAt > 60_000) {
+        this._lastSaveErrAt = now;
+        console.error(`[bulk] 进度状态写入失败(${this.statePath}): ${e.message}；本次进度可能无法在重启后恢复`);
+      }
+    }
   }
 
   /** muse.db 是否可用 */

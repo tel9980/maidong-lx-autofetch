@@ -59,9 +59,9 @@ jobs:
         run: |
           docker compose -f docker-compose.yml config -q
 
-      - name: Read version from server.js
+      - name: Read version from package.json
         id: ver
-        run: echo "version=$(sed -n "s/^const VERSION = '\(.*\)';/\1/p" server.js | head -n1)" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU (arm64 交叉构建)
         uses: docker/setup-qemu-action@v3

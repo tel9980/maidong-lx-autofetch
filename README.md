@@ -80,6 +80,11 @@ hostname -I
 
 > 这个 APK 由 GitHub Actions 自动编译，每次更新 `android-tv/` 源码会自动重建。装好 APK 后，上面第 2 步的浏览器网址就不用记了。
 
+> **APK 签名**：正式发布用 release keystore 签名。仓库维护者需在 repo Settings → Secrets and variables → Actions 配 4 个 secret：
+> `ANDROID_KEYSTORE_BASE64`（keystore 文件 base64 编码）、`ANDROID_KEYSTORE_PASSWORD`、
+> `ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。没配这些 secret（如 fork）时自动回退 debug 签名，
+> 仍可本地安装，只是升级时系统可能要求先卸载旧版。versionCode 随 CI 运行号递增，装新版能覆盖升级。
+
 > **给老人用**：把 [docs/老人使用说明.md](docs/老人使用说明.md) 打印出来贴电视旁，上面只有「每天两步 + 出问题怎么办」。
 > 小主机断电 / 重启后，容器会自动拉起、电视会自动重连，**不用重新设置地址**。
 
@@ -202,7 +207,7 @@ docker compose up -d
 - **默认密钥拒绝启动**：`LIVE_PROXY_SECRET` 没设或仍是 `change-me-to-a-random-hex` 时服务拒绝启动（打印 `openssl rand -hex 16` 指引）。
 - **可选非 root 运行**：设置 `PUID` / `PGID` 后容器降权运行（默认 root，兼容 NAS 上 root 属主的卷）。
 - **多架构镜像**：主镜像与 cloud189-sync 镜像都构建 `linux/amd64` + `linux/arm64`，ARM NAS 直接拉。
-- **镜像带版本号**：除 `latest` 外还会打 `v1.3.0` 标签（从 `server.js` 的 `VERSION` 读），方便回滚。
+- **镜像带版本号**：除 `latest` 外还会打 `v1.4.5` 标签（从 `package.json` 的 `version` 读，与 `server.js` 单一真源），方便回滚。
 - **CI 加了校验**：推镜像前跑 `node --check`（server.js、src/*.js、电视端 app.js），构建后启动容器
    请求 `/api/v1/health` 做冒烟；上游有新 commit 时每周一自动开 issue 提醒升级。
 - **APK**：`versionCode` 跟随 CI 运行号自动递增（装新版能覆盖升级）；首次扫描局域网并发提到 64、

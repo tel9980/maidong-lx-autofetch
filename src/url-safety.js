@@ -52,10 +52,10 @@ function isForbiddenIp(ip) {
 }
 
 /**
- * 断言 URL 可安全访问。allowPrivate=true 时只放开私网（给内网直播源），
- * 169.254.169.254 元数据地址始终拦截。
+ * 断言 URL 可安全访问，返回 { url, addresses }（addresses = 已校验过的 IP）。
+ * allowPrivate=true 时只放开私网（给内网直播源），169.254.169.254 元数据地址始终拦截。
  */
-async function assertPublicUrl(urlStr, { allowPrivate = false } = {}) {
+async function assertPublicUrlDetailed(urlStr, { allowPrivate = false } = {}) {
   let u;
   try { u = new URL(String(urlStr)); } catch (_) { throw new Error('URL 非法'); }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('不支持的 URL 协议: ' + u.protocol);
@@ -79,7 +79,39 @@ async function assertPublicUrl(urlStr, { allowPrivate = false } = {}) {
   if (!allowPrivate && addresses.some((ip) => isForbiddenIp(ip))) {
     throw new Error('禁止访问私网/环回/链路本地地址: ' + host);
   }
-  return u;
+  return { url: u, addresses };
+}
+
+/** 兼容旧调用：只返回 URL。 */
+async function assertPublicUrl(urlStr, opts = {}) {
+  return (await assertPublicUrlDetailed(urlStr, opts)).url;
+}
+
+/**
+ * 校验 URL 并生成「钉死已校验 IP」的 lookup 回调，供 http(s).request 使用。
+ *
+ * 为什么需要：assertPublicUrl 用 dns.lookup 解析并校验 IP，但 lib.request({ hostname })
+ * 会再解析一次 DNS。两次解析之间域名可重绑定到私网 IP，校验就白做了（DNS rebinding）。
+ * 把校验得到的地址通过 lookup 回调固定下来，连接阶段不再二次解析，堵住这个 TOCTOU 窗口。
+ * hostname 仍保留原域名，HTTPS 的 SNI / Host 头因此不受影响。
+ */
+async function safeRequestTarget(urlStr, opts = {}) {
+  const { url, addresses } = await assertPublicUrlDetailed(urlStr, opts);
+  const addrs = addresses.slice();
+  const lookup = (hostname, options, callback) => {
+    const all = !!(options && options.all);
+    let chosen = addrs;
+    if (options && options.family) {
+      const matched = addrs.filter((a) => net.isIP(a) === options.family);
+      if (matched.length) chosen = matched;
+    }
+    if (!chosen.length) return callback(new Error('无已校验的 IP 地址'));
+    if (all) {
+      return callback(null, chosen.map((a) => ({ address: a, family: net.isIP(a) })));
+    }
+    return callback(null, chosen[0], net.isIP(chosen[0]));
+  };
+  return { url, addresses: addrs, lookup };
 }
 
 function isLoopbackOrPrivateV4(ip) {
@@ -114,11 +146,14 @@ function fetchWithSafeRedirects(urlStr, opts = {}) {
     let hops = 0;
     let activeReq = null;
     const next = async () => {
-      let u;
-      try { u = await assertPublicUrl(current, { allowPrivate }); } catch (e) { return reject(e); }
+      let u, lookup;
+      try {
+        ({ url: u, lookup } = await safeRequestTarget(current, { allowPrivate }));
+      } catch (e) { return reject(e); }
       const lib = u.protocol === 'https:' ? https : http;
       const req = lib.request({
         hostname: u.hostname, port: u.port || undefined,
+        lookup, // 钉死已校验的 IP，杜绝校验与连接之间的 DNS rebinding
         path: u.pathname + u.search, method,
         headers: { 'User-Agent': 'MaidongKTV/1.0', ...headers },
         timeout,
@@ -154,4 +189,7 @@ function fetchWithSafeRedirects(urlStr, opts = {}) {
   });
 }
 
-module.exports = { assertPublicUrl, fetchWithSafeRedirects, isForbiddenIp, MAX_REDIRECTS };
+module.exports = {
+  assertPublicUrl, assertPublicUrlDetailed, safeRequestTarget,
+  fetchWithSafeRedirects, isForbiddenIp, MAX_REDIRECTS,
+};

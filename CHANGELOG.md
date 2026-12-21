@@ -8,6 +8,11 @@
 ## [Unreleased]
 
 ### Added
+- `src/db-backup.js` + `test/db-backup.test.js`（6 项）：SQLite WAL 模式下用 `VACUUM INTO` 生成一致性快照，
+  修复 `backupData()` 直接 copyFile 会漏未 checkpoint 数据的问题；`test/grafana-config.test.js`（6 项）
+  校验看板/告警指标名与 `/metrics` 对齐；`test/url-safety.test.js`（12 项）、`test/lx-sandbox.test.js`（13 项）、
+  `test/vendor-ktv-api.test.js`（12 项）补齐三个安全模块的单测。本轮 Node 单测共 115 项。
+- APK 正式签名支持：CI 从 GitHub Secrets 解出 release keystore 构建已签名 release 变体，未配置时回退 debug。
 - `web-tv/assets/lyric.js` + `app.js` 逐字歌词：QRC/YRC 内嵌字级时间戳逐字高亮，普通 LRC 按字数均分近似，rAF 平滑重绘。
 - `web-tv/assets/vocal.js` + `app.js` 原唱/伴奏即时切换：Web Audio 中置人声抵消（L-R），MV 模式自动禁用并提示。
 - **客人限时邀请**：`src/auth.js` 新增 HMAC 签名短期 token（g.<expiry>.<sig>）+ 独立 `md_guest` cookie + 搜索/点歌白名单；
@@ -29,21 +34,16 @@
   并补充「小主机坏了怎么办」备用节——用电视上已有的 TVBox 填 `https://hy.663.de5.net/live.txt` 直接看电视。
 
 ### Fixed
+- SSRF 校验与连接间的 DNS rebinding 时间窗：`assertPublicUrl()` 校验域名后 `lib.request({hostname})` 会二次解析，
+  两次之间域名可 rebinding 到私网。新增 `safeRequestTarget()` 钉住已校验 IP，代理缓存与直播反代两处请求点改用它。
+- 版本号三处硬编码漂移：`server.js` 改从 `package.json` 读版本，`docker.yml` 同步，`config-check.sh` 加校验。
+- `bulk.js` 的 `_saveState()` 空 catch 静默吞进度写失败：加 60s 节流错误日志。
+- `CHANGELOG.md` 的 `[Unreleased]` 重复 `### Fixed` 标题；`docs/grafana/README.md` 的指标名写全为 `maidong_cache_max_bytes`。
 - 电视端（`MainActivity.kt`）小主机重启后不再弹回设置页、不再删除已保存地址：
   启动时连不上会显示「小主机正在启动，请稍候…」并每 3 秒自动重试，起来后自动加载；
   播放中断线也走同一自动重连流程。遥控器「菜单」键仍可随时改地址。
 - `setup.sh` 在 systemd 主机上自动 `systemctl enable docker`（容器 restart 策略只管容器，
   Docker 服务本身开机自启是另一回事）；NAS 无 systemd 时安全跳过。
-
-### Changed
-- `server.js` 只保留启动装配与 `handleApi` 分发；`prefsUpdatedAt` 改为 `prefsState.updatedAt` 对象引用。
-- Dockerfile 补 `COPY src/routes/`；CI 语法检查覆盖 `src/routes/*.js`。
-- 文档中的鉴权用法改为优先 `/login`；旧的 `?token=` 仍兼容，但校验通过后 302 到去掉 token 的干净 URL。
-- CI 不再硬编码上游 commit，改为从 `Dockerfile` 读取，避免与镜像构建锁定版本不一致。
-- `.env.example` 的 `ACCESS_TOKEN` 注释同步为 `/login` 用法。
-- `OPTIMIZATION.md` 标注已修复/已处理的项，并记录上游无许可证的核对结果。
-
-### Fixed
 - 遥控器弹窗返回键语义错乱：`web-tv/assets/app.js` 新增 `mdBack()` 统一入口（弹窗 > 子页），
   APK `MainActivity.kt` 通过 `mdBridge.onModal()` 同步弹窗状态，返回键优先关弹窗，不再误退出应用。
 - 列表刷新/切页焦点丢失：`app.js` 新增 `withFocusRestore()`，歌曲行用 `songId|title`、直播行用频道 URL
@@ -63,6 +63,14 @@
   `cloud189-sync/test_sync.py` 增哈希与换源回归测试。
 - `README.md` 验证命令中的陈旧版本号（原写 1.2.0，与 `server.js` 的 1.4.5 不符）。
 - 访问 token 经 URL query 传递导致的凭据泄漏路径（见上方 `/login`）。
+
+### Changed
+- `server.js` 只保留启动装配与 `handleApi` 分发；`prefsUpdatedAt` 改为 `prefsState.updatedAt` 对象引用。
+- Dockerfile 补 `COPY src/routes/`；CI 语法检查覆盖 `src/routes/*.js`。
+- 文档中的鉴权用法改为优先 `/login`；旧的 `?token=` 仍兼容，但校验通过后 302 到去掉 token 的干净 URL。
+- CI 不再硬编码上游 commit，改为从 `Dockerfile` 读取，避免与镜像构建锁定版本不一致。
+- `.env.example` 的 `ACCESS_TOKEN` 注释同步为 `/login` 用法。
+- `OPTIMIZATION.md` 标注已修复/已处理的项，并记录上游无许可证的核对结果。
 
 ## [1.4.5] - 2026-12-20
 

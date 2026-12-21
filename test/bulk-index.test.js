@@ -60,3 +60,34 @@ test('BulkDownloader: 反盗版/失败记录按文件 mtime 缓存，写后仍�
   assert.equal(dl.antipiracyCount(), 2);
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('BulkDownloader: _saveState 写失败会打错误日志（不再静默吞）', () => {
+  const { root, dataDir, dl } = makeEnv();
+  // 把 statePath 指向一个目录，导致 writeFileSync 抛 EISDIR
+  dl.statePath = dataDir;
+  const origError = console.error;
+  const logs = [];
+  console.error = (...args) => logs.push(args.join(' '));
+  try {
+    dl._saveState();
+    assert.equal(logs.length, 1, '首次失败应打一条日志');
+    assert.match(logs[0], /进度状态写入失败/);
+    assert.match(logs[0], /本次进度可能无法在重启后恢复/);
+    // 节流：60s 内第二次失败不再打
+    dl._saveState();
+    assert.equal(logs.length, 1, '同一错误 60s 内只打一次');
+  } finally {
+    console.error = origError;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('BulkDownloader: _saveState 正常写入可在重启后读回', () => {
+  const { root, dl } = makeEnv();
+  dl.state.done = 7;
+  dl._saveState();
+  const raw = JSON.parse(fs.readFileSync(dl.statePath, 'utf8'));
+  assert.equal(raw.done, 7);
+  assert.equal(raw.running, false);
+  fs.rmSync(root, { recursive: true, force: true });
+});

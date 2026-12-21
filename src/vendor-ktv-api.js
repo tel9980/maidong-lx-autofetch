@@ -362,7 +362,7 @@
   global.KtvBridgeApiVersion = 3;
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {KtvApi: KtvApi, CONFIG: CONFIG};
+    module.exports = {KtvApi: KtvApi, CONFIG: CONFIG, md5: md5, isDemoUrl: isDemoUrl, parseJsonBody: parseJsonBody};
   }
 
 })(typeof window !== 'undefined' ? window : this);

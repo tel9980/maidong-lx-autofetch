@@ -35,7 +35,7 @@ function onFatal(type, e) {
 process.on('uncaughtException', (e) => onFatal('uncaughtException', e));
 process.on('unhandledRejection', (e) => onFatal('unhandledRejection', e));
 
-const { assertPublicUrl, MAX_REDIRECTS } = require('./src/url-safety');
+const { assertPublicUrl, safeRequestTarget, MAX_REDIRECTS } = require('./src/url-safety');
 const { planEviction } = require('./src/cache-lru');
 const { EvictedStore } = require('./src/evicted');
 const auth = require('./src/auth');
@@ -70,6 +70,7 @@ const { BulkDownloader } = require('./src/bulk');
 const { SongQueue } = require('./src/queue');
 const { MuseRank } = require('./src/muse-rank');
 const { KtvApi } = require('./src/vendor-ktv-api');
+const { backupSqliteFile, hasWalSibling } = require('./src/db-backup');
 const dlBudget = require('./src/dl-budget');
 const {
   createSemaphore, pruneUrlCache, capMap, etagFor, rewriteLivePlaylist, checkFreeSpace, freeBytes,
@@ -207,7 +208,8 @@ function resolveMuseUrl(no) {
   return job;
 }
 
-const VERSION = '1.4.5';
+// 版本号单一真源：package.json，避免三处硬编码漂移
+const VERSION = require('./package.json').version;
 const PORT = Number(process.env.PORT || 8080);
 const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT || 18888);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -802,14 +804,17 @@ function proxyAndCacheInner(remoteUrl, res, opts = {}) {
       // URL 语法/协议先行校验；公网校验在 proxyAndCache 入口与每次跳转前做（异步）
       try { target_ = new URL(u); } catch (e) { return reject(new Error('invalid url')); }
       if (target_.protocol !== 'http:' && target_.protocol !== 'https:') return reject(new Error('unsupported protocol'));
-      // 每一跳都重新解析 DNS 并检查私网，防 DNS rebinding / 跳转到内网
-      try { await assertPublicUrl(u, { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS }); } catch (e) { return reject(e); }
+      // 每一跳都重新解析 DNS 并检查私网，且把已校验 IP 钉进请求，防 DNS rebinding / 跳转到内网
+      let lookup;
+      try { ({ lookup } = await safeRequestTarget(u, { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS })); }
+      catch (e) { return reject(e); }
       const lib = target_.protocol === 'https:' ? https : http;
       const partPath = targetPath ? `${targetPath}.part` : null;
       if (partPath) activeDownloads.add(path.resolve(partPath));
       const removeActive = () => { if (partPath) activeDownloads.delete(path.resolve(partPath)); };
       const up = lib.request({
         hostname: target_.hostname,
+        lookup,
         port: target_.port || (target_.protocol === 'https:' ? 443 : 80),
         path: target_.pathname + target_.search,
         method: 'GET',
@@ -1208,8 +1213,9 @@ async function handleLiveHls(req, res, upstreamInput, sig) {
       let u;
       try { u = new URL(target); } catch (e) { return fail(new Error('invalid url')); }
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return fail(new Error('unsupported protocol'));
-      // 每跳重新 DNS 解析并校验公网地址；跳过私网仅在 LIVE_ALLOW_PRIVATE_HOSTS=true 时生效
-      try { await assertPublicUrl(u.toString(), { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS }); }
+      // 每跳重新 DNS 解析并校验公网地址，且钉住已校验 IP；跳过私网仅在 LIVE_ALLOW_PRIVATE_HOSTS=true 时生效
+      let lookup;
+      try { ({ lookup } = await safeRequestTarget(u.toString(), { allowPrivate: LIVE_ALLOW_PRIVATE_HOSTS })); }
       catch (e) { return fail(new Error('直播源地址不被允许: ' + e.message)); }
       if (++redirects > MAX_REDIRECTS) return fail(new Error('重定向次数过多'));
       const isSeg = /\.(ts|m4s)$/i.test(u.pathname);
@@ -1224,7 +1230,7 @@ async function handleLiveHls(req, res, upstreamInput, sig) {
       }
       const lib = u.protocol === 'https:' ? https : http;
       const up = lib.request({
-        hostname: u.hostname, port: u.port || undefined,
+        hostname: u.hostname, lookup, port: u.port || undefined,
         path: u.pathname + u.search, method: 'GET',
         headers: { 'User-Agent': 'MaidongKTV-Live/1.0', Referer: u.origin },
         timeout: 20000,
@@ -1493,7 +1499,17 @@ async function backupData() {
     await fs.promises.mkdir(dir, { recursive: true });
     for (const [srcRel, dstName] of files) {
       try {
-        await fs.promises.copyFile(path.join(DATA_DIR, srcRel), path.join(dir, dstName));
+        const srcAbs = path.join(DATA_DIR, srcRel);
+        const dstAbs = path.join(dir, dstName);
+        if (dstName === 'muse.db') {
+          // SQLite 可能处于 WAL 模式：用 VACUUM INTO 生成一致性快照，避免拷到未 checkpoint 的旧数据
+          const mode = backupSqliteFile(srcAbs, dstAbs);
+          if (hasWalSibling(srcAbs) && mode !== 'vacuum') {
+            console.warn('[backup] muse.db 存在 WAL 但一致性快照失败，已回退普通拷贝');
+          }
+        } else {
+          await fs.promises.copyFile(srcAbs, dstAbs);
+        }
       } catch (_) { /* 某个文件不存在就跳过 */ }
     }
     const dirs = (await fs.promises.readdir(backupRoot, { withFileTypes: true }))

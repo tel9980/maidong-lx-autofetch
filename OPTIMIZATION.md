@@ -144,3 +144,60 @@
 > 结论：这个项目的短板不在功能，而在**文档一致性与维护流程**。11 条优化项已全部处理完毕（含 `/m` 边界、
 > 鉴权抽离、路由域拆分、Grafana 看板）。后续升级继续沿用固定 commit +
 > 半自动脚本 + CI 兜底，不再追求一次性重写。
+
+---
+
+## 第二轮：测试覆盖与维护流程加固（2026-12-21，已全部处理）
+
+第一轮 11 项完成后，又做了一轮代码审查，发现 8 处覆盖/一致性缺口，本轮全部修复并补测：
+
+### 12. 安全模块无单测 + SSRF 校验与连接间 DNS rebinding 时间窗（已修复）
+
+- **问题**：`src/url-safety.js`、`src/lx-sandbox.js`、`src/vendor-ktv-api.js` 三个安全/解析模块无任何单测。
+  更严重的是 `assertPublicUrl()` 用 `dns.lookup` 校验域名解析到公网，但随后 `lib.request({hostname})`
+  让 Node 二次解析——两次之间域名可 rebinding 到私网 IP（TOCTOU），绕过 SSRF 防护。
+- **处理**：新增 `safeRequestTarget()` 返回钉住已校验 IP 的 `lookup` 回调（`family`/`all` 选项均支持），
+  `proxyAndCache` 与直播反代两处请求点改用它；新增 `test/url-safety.test.js`（12 项，含 rebinding 回归）、
+  `test/lx-sandbox.test.js`（13 项）、`test/vendor-ktv-api.test.js`（12 项，含手写 MD5 与 Node crypto 对齐）。
+- **收益**：SSRF 信任边界从"校验过"加固到"连接的就是校验过的那个 IP"，且三模块有回归网。
+
+### 13. 版本号三处硬编码（已修复）
+
+- **问题**：`server.js`、`package.json`、`README.md` 各写死 `1.4.5`，易漂移。
+- **处理**：`server.js` 改为 `require('./package.json').version`；`docker.yml` 从 `package.json` 读版本打镜像 tag；
+  `config-check.sh` 加校验（server/docker/README 同源）。
+
+### 14. CHANGELOG 重复标题 + 校验缺口（已修复）
+
+- **问题**：`[Unreleased]` 里两个 `### Fixed` 块中间夹了一个 `### Changed`，不符合 Keep a Changelog 结构。
+- **处理**：合并固定块、Changed 移到末尾；`config-check.sh` 加 awk 检测重复标题。
+
+### 15. APK 用 debug 签名（已修复）
+
+- **问题**：CI 用 debug keystore 签名，升级时系统可能要求先卸载旧版。
+- **处理**：`build.gradle.kts` 加 release signingConfig（从环境变量读 keystore），`android-tv-apk.yml`
+  从 GitHub Secrets 解出 keystore 构建 release 变体；未配 secret（fork）时回退 debug；
+  versionCode 仍随运行号递增。README 补充 4 个 secret 的配置说明。
+
+### 16. bulk.js 进度写失败静默吞掉（已修复）
+
+- **问题**：`_saveState()` 空 catch，磁盘满/只读时用户以为在续跑，重启后进度全丢。
+- **处理**：加节流错误日志（60s 一次）；`test/bulk-index.test.js` 增 2 项回归。
+
+### 17. Grafana 配置无测试（已修复）
+
+- **问题**：看板/告警的 PromQL 指标名可能与 `/metrics` 实际暴露漂移，改了端点不会发现。
+- **处理**：新增 `test/grafana-config.test.js`（6 项）：JSON/YAML 合法性、看板与告警引用的指标
+  必须都被 `/metrics` 暴露、README 指标表与端点一致、无孤儿指标。测试顺带发现并修正了 README
+  里 `cache_bytes / max_bytes` 应写全名 `maidong_cache_max_bytes` 的漂移。
+
+### 18. SQLite 备份一致性（已修复）
+
+- **问题**：`backupData()` 对 `muse.db` 直接 `copyFile`，WAL 模式下未 checkpoint 的事务在 `-wal` 文件里，
+  备份会拿到过期/不一致快照。
+- **处理**：新增 `src/db-backup.js`，用 SQLite 的 `VACUUM INTO` 生成一致性单文件快照（含 WAL 数据），
+  非 SQLite/被锁时回退普通拷贝；`backupData()` 对 muse.db 改用它，有 WAL 但回退时打告警。
+  `test/db-backup.test.js`（6 项）含"普通拷贝漏数据"的回归对比。
+
+> 本轮后 Node 单测从 78 项增至 **115 项**，Python 单测 20 项，`config-check.sh` 全绿。
+> 测试覆盖的短板（安全模块、配置漂移、备份一致性）已补齐。
