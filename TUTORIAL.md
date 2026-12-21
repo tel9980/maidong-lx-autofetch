@@ -85,6 +85,14 @@
 
 下载：打开本仓库 [Releases](https://github.com/tel9980/maidong-lx-autofetch/releases/tag/tv-apk-latest)，下载 `maidong-ktv-tv.apk`，拷到 U 盘插电视安装（电视需允许「未知来源」）。装好后服务端更新不用重装 APK。
 
+### 开机自动恢复（装好后就不用管了）
+
+- 两个容器都是 `restart: unless-stopped`：小主机断电、重启、进程崩了，都会自己起来。
+- 还需 **Docker 服务本身开机自启**：普通 Linux 主机跑 `./setup.sh` 会自动 `systemctl enable docker`；NAS 的 Docker 套件一般自带，不用管。
+- 电视端保存了地址：小主机重启时电视会停在「小主机正在启动，请稍候…」**自动重连**，不会弹回设置页、不会丢地址。老人什么都不用做。
+
+> 给家里老人看的一页纸：[docs/老人使用说明.md](docs/老人使用说明.md)，可打印贴电视旁。
+
 ---
 
 ## 第 3 步（可选）：把天翼云盘的歌接进来

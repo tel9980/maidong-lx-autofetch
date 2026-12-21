@@ -13,6 +13,11 @@
 #   docker exec cloud189-sync python3 /app/sync.py     立即同步一次
 #   docker exec cloud189-sync tail -f /var/log/sync.log
 #
+# 开机自动恢复（老人不用管）：
+#   - 两个容器都是 restart: unless-stopped —— 断电/重启/进程崩溃后自动拉起；
+#   - 还需 Docker 服务本身开机自启（普通 Linux 跑 setup.sh 会自动 enable docker；
+#     NAS 的 Docker 套件一般自带）。两者配合 = 小主机通电后服务自己起来。
+#
 # 端口、目录、并发等都可以在 .env 里覆盖（见 .env.example / setup.sh）。
 
 services:

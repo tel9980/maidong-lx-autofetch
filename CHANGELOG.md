@@ -25,6 +25,14 @@
 - `GET/POST /login` 一次性登录页：表单提交 token，服务端只回写 HttpOnly cookie 并 302 到干净 URL，
   token 不进地址栏、浏览器历史或代理日志。
 - `test/auth-login.test.js`：登录页、错误 token、302 清洗与 cookie 属性的回归测试。
+- `docs/老人使用说明.md`：给家里老人看的一页纸（每天两步 + 出问题怎么办），README / TUTORIAL 已链接。
+
+### Fixed
+- 电视端（`MainActivity.kt`）小主机重启后不再弹回设置页、不再删除已保存地址：
+  启动时连不上会显示「小主机正在启动，请稍候…」并每 3 秒自动重试，起来后自动加载；
+  播放中断线也走同一自动重连流程。遥控器「菜单」键仍可随时改地址。
+- `setup.sh` 在 systemd 主机上自动 `systemctl enable docker`（容器 restart 策略只管容器，
+  Docker 服务本身开机自启是另一回事）；NAS 无 systemd 时安全跳过。
 
 ### Changed
 - `server.js` 只保留启动装配与 `handleApi` 分发；`prefsUpdatedAt` 改为 `prefsState.updatedAt` 对象引用。

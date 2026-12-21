@@ -48,6 +48,20 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
+# 让 Docker 服务本身开机自启（容器 restart 策略只管容器，不管 Docker 服务）。
+# 普通 Linux 主机用 systemd；NAS 的 Docker 套件一般自带开机自启，探测不到就跳过、不报错。
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service >/dev/null 2>&1; then
+  if systemctl is-enabled --quiet docker.service 2>/dev/null; then
+    echo "==> Docker 服务已是开机自启"
+  elif systemctl enable docker.service >/dev/null 2>&1; then
+    echo "==> 已开启 Docker 服务开机自启"
+  else
+    echo "⚠️  无法自动开启 Docker 自启（可能需要 sudo），请手动执行：sudo systemctl enable docker" >&2
+  fi
+else
+  echo "==> 未检测到 systemd（NAS/Dockge 一般自带开机自启），跳过 Docker 自启设置"
+fi
+
 echo "==> 启动服务（首次会拉镜像，稍等）"
 docker compose up -d
 echo

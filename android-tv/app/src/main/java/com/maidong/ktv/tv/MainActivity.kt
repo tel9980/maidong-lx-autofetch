@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.Window
@@ -46,6 +48,8 @@ class MainActivity : AppCompatActivity() {
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var connectionExecutor: ExecutorService? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var retryRunnable: Runnable? = null
     private var setupGeneration = 0
     private var pageLoaded = false
     // 网页当前是否处于子页（含开机默认进的直播页），由 JS 桥接同步推送，供返回键判断。
@@ -83,17 +87,18 @@ class MainActivity : AppCompatActivity() {
             showSetup()
         } else {
             // 已保存的地址只在启动时自动验证；验证失败就回到选择页面。
-            showTvPage(configuredUrl, checkBeforeLoad = true)
+            showTvPage(configuredUrl, checkBeforeLoad = true, waitForServer = true)
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun showTvPage(serverUrl: String, checkBeforeLoad: Boolean) {
+    private fun showTvPage(serverUrl: String, checkBeforeLoad: Boolean, waitForServer: Boolean = false) {
         val normalized = normalizeServerUrl(serverUrl) ?: run {
             showSetup("服务器地址无效，请重新选择")
             return
         }
         cancelConnectionWork()
+        cancelRetry()
         root.removeAllViews()
         pageLoaded = false
         showConnecting("正在连接 $normalized …")
@@ -151,9 +156,12 @@ class MainActivity : AppCompatActivity() {
             checkServerAsync(normalized) { ok ->
                 if (ok) {
                     prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
-                    runOnUiThread { open() }
+                    open()
+                } else if (waitForServer) {
+                    // 小主机可能正在开机：别弹回设置页折腾老人，原地等它起来。
+                    scheduleRetry(normalized, generation, open, 1)
                 } else {
-                    runOnUiThread { showSetup("上次服务器无法连接，请重新选择") }
+                    showSetup("连不上 $normalized，请检查主机是否已开机、地址是否正确")
                 }
             }
         } else {
@@ -166,6 +174,7 @@ class MainActivity : AppCompatActivity() {
     private fun showSetup(message: String? = null) {
         setupGeneration++
         cancelConnectionWork()
+        cancelRetry()
         destroyWebView()
         root.removeAllViews()
 
@@ -244,6 +253,7 @@ class MainActivity : AppCompatActivity() {
     private fun startLanScan() {
         val generation = ++setupGeneration
         cancelConnectionWork()
+        cancelRetry()
         showConnecting("正在搜索局域网内的麦动KTV服务端…")
         val addresses = localSubnetCandidates()
         if (addresses.isEmpty()) {
@@ -296,6 +306,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 小主机开机/重启时服务要几十秒才就绪。这里保留已保存的地址，定时重试，
+     * 全程不弹设置页——老人不用做任何操作，电视自己会连上。
+     */
+    private fun scheduleRetry(serverUrl: String, generation: Int, open: () -> Unit, attempt: Int) {
+        if (isFinishing || generation != setupGeneration) return
+        cancelRetry()
+        val tip = if (attempt <= 12) {
+            "小主机正在启动，请稍候…"
+        } else {
+            "还在等小主机开机…（按遥控器『菜单』键可重新设置地址）"
+        }
+        showConnecting(tip)
+        val retry = Runnable {
+            retryRunnable = null
+            if (isFinishing || generation != setupGeneration) return@Runnable
+            checkServerAsync(serverUrl) { ok ->
+                if (isFinishing || generation != setupGeneration) return@checkServerAsync
+                if (ok) {
+                    prefs.edit().putString(KEY_SERVER_URL, serverUrl).apply()
+                    open()
+                } else {
+                    scheduleRetry(serverUrl, generation, open, attempt + 1)
+                }
+            }
+        }
+        retryRunnable = retry
+        mainHandler.postDelayed(retry, BOOT_RETRY_MS)
+    }
+
+    private fun cancelRetry() {
+        retryRunnable?.let { mainHandler.removeCallbacks(it) }
+        retryRunnable = null
+    }
+
     /** 指纹校验：/api/v1/health 返回 200 且包含 maidong-ktv-server。 */
     private fun checkServer(serverUrl: String): Boolean {
         return runCatching {
@@ -338,9 +383,15 @@ class MainActivity : AppCompatActivity() {
     private fun connectionLost(message: String) {
         if (!pageLoaded || isFinishing) return
         pageLoaded = false
-        prefs.edit().remove(KEY_SERVER_URL).apply()
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-        showSetup("服务器连接失败，请重新选择或输入地址")
+        // 关键：绝不删已保存的地址。小主机重启后靠它自动重连，删了老人就得重新配置。
+        val saved = configuredUrl
+        Toast.makeText(this, "$message，正在自动重连…", Toast.LENGTH_SHORT).show()
+        destroyWebView()
+        if (saved.isNotBlank()) {
+            showTvPage(saved, checkBeforeLoad = true, waitForServer = true)
+        } else {
+            showSetup("服务器连接失败，请重新选择或输入地址")
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -417,6 +468,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         cancelConnectionWork()
+        cancelRetry()
         hideCustomView()
         destroyWebView()
         super.onDestroy()
@@ -445,5 +497,6 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS = "maidong_ktv_tv"
         private const val KEY_SERVER_URL = "server_url"
         private const val DEFAULT_PORT = 8080
+        private const val BOOT_RETRY_MS = 3000L
     }
 }
