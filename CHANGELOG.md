@@ -25,7 +25,8 @@
 - `GET/POST /login` 一次性登录页：表单提交 token，服务端只回写 HttpOnly cookie 并 302 到干净 URL，
   token 不进地址栏、浏览器历史或代理日志。
 - `test/auth-login.test.js`：登录页、错误 token、302 清洗与 cookie 属性的回归测试。
-- `docs/老人使用说明.md`：给家里老人看的一页纸（每天两步 + 出问题怎么办），README / TUTORIAL 已链接。
+- `docs/老人使用说明.md`：给家里老人看的一页纸（每天两步 + 出问题怎么办），README / TUTORIAL 已链接；
+  并补充「小主机坏了怎么办」备用节——用电视上已有的 TVBox 填 `https://hy.663.de5.net/live.txt` 直接看电视。
 
 ### Fixed
 - 电视端（`MainActivity.kt`）小主机重启后不再弹回设置页、不再删除已保存地址：
