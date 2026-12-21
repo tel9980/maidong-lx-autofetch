@@ -78,6 +78,10 @@ hostname -I
 
 **下载地址**：打开本仓库的 [Releases](https://github.com/tel9980/maidong-lx-autofetch/releases/tag/tv-apk-latest)，下载 `maidong-ktv-tv.apk`，拷到 U 盘插电视上安装（电视要允许「未知来源」安装）。
 
+> 没有 U 盘时：在电视设置里打开「开发者选项 → USB 调试 / ADB 调试」（部分品牌叫「网络调试」），
+> 手机和电视连同一个 Wi-Fi，用支持无线 ADB 的工具连接电视的 `IP:5555` 安装同一个 APK 即可。
+> 装完建议把电视的 ADB 开关关掉。运营商定制盒子通常没有开发者选项，这种情况还是用 U 盘。
+
 > 这个 APK 由 GitHub Actions 自动编译，每次更新 `android-tv/` 源码会自动重建。装好 APK 后，上面第 2 步的浏览器网址就不用记了。
 
 > **APK 签名**：正式发布用 release keystore 签名。仓库维护者需在 repo Settings → Secrets and variables → Actions 配 4 个 secret：

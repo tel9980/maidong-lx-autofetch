@@ -85,6 +85,8 @@
 
 下载：打开本仓库 [Releases](https://github.com/tel9980/maidong-lx-autofetch/releases/tag/tv-apk-latest)，下载 `maidong-ktv-tv.apk`，拷到 U 盘插电视安装（电视需允许「未知来源」）。装好后服务端更新不用重装 APK。
 
+没有 U 盘：电视打开「开发者选项 → USB 调试 / ADB 调试」，手机和电视连同一个 Wi-Fi，用支持无线 ADB 的工具连 `IP:5555` 安装，装完关掉 ADB 开关。
+
 ### 开机自动恢复（装好后就不用管了）
 
 - 两个容器都是 `restart: unless-stopped`：小主机断电、重启、进程崩了，都会自己起来。
