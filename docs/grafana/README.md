@@ -17,8 +17,17 @@
 | `maidong_uptime_seconds` | 进程运行时长 |
 | `maidong_disk_free_bytes` | 曲库卷剩余字节（找不到挂载卷时不输出） |
 | `maidong_cache_bytes / maidong_cache_max_bytes` | 本地缓存占用 / 上限（缓存未启用时不输出） |
+| `maidong_muse_url_hits_total / maidong_muse_url_misses_total` | 音源直链解析（muse）命中 / 未命中计数 |
+| `maidong_kw_url_hits_total / maidong_kw_url_misses_total` | 酷我直链缓存命中 / 未命中计数 |
+| `maidong_kw_url_failures_total / maidong_lx_url_failures_total` | 酷我直链解析失败 / lx 沙箱解析失败计数 |
+| `maidong_song_cache_hits_total / maidong_song_cache_misses_total` | `/stream` 请求命中本地缓存 / 走下载的计数 |
+| `maidong_cache_download_failures_total / maidong_cache_retries_total` | 缓存下载失败次数 / 已排期的失败重试次数 |
+| `maidong_song_cache_failed` | 当前处于失败待重试状态的歌曲数 |
+| `maidong_live_channels` / `maidong_live_refresh_failures` | 直播频道数 / 连续刷新失败次数 |
+| `maidong_bulk_running / maidong_bulk_total / maidong_bulk_done / maidong_bulk_failed` | 批量下载状态：是否运行中 / 总量 / 已完成 / 失败数 |
+| `maidong_backup_last_ok / maidong_backup_last_run_timestamp_seconds` | 最近一次备份是否成功（1/0）/ 最近一次备份时间（备份未跑过时不输出） |
 
-> 如果设了 `ACCESS_TOKEN`，`/metrics` 同样要鉴权。Prometheus 侧推荐用 `params: token: ['<ACCESS_TOKEN>']`（对应本服务的 `?token=` 入口），**注意保护 prometheus.yml 文件权限**；或把 Prometheus 放在本机回环，由回环豁免直接抓。不要关闭/target 裸奔在公网。
+> 如果设了 `ACCESS_TOKEN`，`/metrics` 同样要鉴权。**推荐用标准 `Authorization: Bearer <ACCESS_TOKEN>` 请求头**（本服务的鉴权同时接受 `X-Access-Token` 头、`?token=` 查询参数和 Cookie；Bearer 头不会像 `?token=` 那样留在 Prometheus 日志和浏览器历史里）。仍推荐把 Prometheus 放在本机回环，由回环豁免直接抓；不要关闭鉴权裸奔在公网。另注意保护 `prometheus.yml` 文件权限。
 
 ## 2. Prometheus 抓取配置
 
@@ -29,9 +38,10 @@ scrape_configs:
   - job_name: maidong-ktv
     scrape_interval: 30s
     metrics_path: /metrics
-    params:
-      # 仅当服务端设了 ACCESS_TOKEN 时需要；没设就删掉这两行
-      token: ['<把你 ACCESS_TOKEN 填这里>']
+    # 仅当服务端设了 ACCESS_TOKEN 时需要；没设就删掉 authorization 两行
+    authorization:
+      type: Bearer
+      credentials: '<把你 ACCESS_TOKEN 填这里>'
     static_configs:
       - targets: ['192.168.1.10:8080']   # 改成 NAS 的 IP:端口
 ```

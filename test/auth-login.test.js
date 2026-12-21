@@ -118,4 +118,24 @@ test('auth: 登录页 POST 换 cookie，?token= 跳干净 URL', async (t) => {
   const wrong = await fetch(`${base}/tv?token=wrong`, { redirect: 'manual' });
   assert.equal(wrong.headers.get('set-cookie'), null);
   assert.notEqual(wrong.status, 302);
+
+  // 6. /login 失败限速：连续 10 次错误后第 11 次被 429，即使这次给对了 token
+  for (let i = 0; i < 10; i++) {
+    const r = await fetch(`${base}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'token=wrong',
+      redirect: 'manual',
+    });
+    assert.equal(r.status, 401, `第 ${i + 1} 次错误应为 401`);
+  }
+  const limited = await fetch(`${base}/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `token=${TOKEN}`,
+    redirect: 'manual',
+  });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) > 0);
+  assert.equal(limited.headers.get('set-cookie'), null);
 });

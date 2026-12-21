@@ -31,21 +31,8 @@ jobs:
         run: bash config-check.sh
 
       - name: Node 单测（补齐上游依赖模块后跑 node --test）
-        run: |
-          set -e
-          # 从 Dockerfile 读上游 commit，避免 CI 与镜像构建锁定版本不一致
-          UPSTREAM_COMMIT=$(grep -oE 'UPSTREAM_COMMIT=[0-9a-f]+' Dockerfile | head -1 | cut -d= -f2)
-          echo "using upstream commit: $UPSTREAM_COMMIT"
-          git clone --quiet --filter=blob:none --no-checkout https://github.com/Mrtangji/maidong-ktv.git /tmp/upstream
-          git -C /tmp/upstream checkout --quiet "$UPSTREAM_COMMIT"
-          for f in /tmp/upstream/src/*.js; do
-            b=$(basename "$f")
-            [ -f "src/$b" ] || cp "$f" "src/$b"
-          done
-          # 手机端页面属于上游固定 commit，本仓库只做边界声明 + 冒烟校验；测试时补齐快照
-          mkdir -p web/m
-          [ -f web/m/index.html ] || cp /tmp/upstream/web/m/index.html web/m/index.html
-          node --test test/*.test.js
+        # 补齐逻辑与本地共用 scripts/with-upstream.sh：commit 从 Dockerfile 读，不覆盖本仓库文件
+        run: bash scripts/with-upstream.sh node --test test/*.test.js
 
       - name: Python syntax check + sync 单测
         run: |

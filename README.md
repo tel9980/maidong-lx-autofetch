@@ -151,6 +151,25 @@ docker compose up -d
 > 想本地自行构建也可以：`docker compose build`（把 compose 里的 `image:` 换成 `build: .`），
 > 需要本机有 git + ffmpeg（Dockerfile 会自动装）。
 
+## 本版优化（v1.5.0）
+
+- **访问鉴权加固**：`/login` 加按 IP 失败限速（10 次 / 5 分钟，超限 429 + `Retry-After` 并推
+  `ALERT_WEBHOOK`）；token 比较统一改常量时间 `safeEqual()`；新增标准 `Authorization: Bearer` 头
+  （Prometheus 抓取不再需要把 token 放 URL）。
+- **未捕获异常先落盘再退出**：`src/fatal-guard.js` 在进程因未捕获异常/未处理 rejection 退出前，
+  先 flush 点歌队列、收藏偏好、曲库索引、指标计数与批量进度（3s 超时兜底；10 分钟内超 5 次才退出）。
+  正常 `SIGTERM` 优雅退出走同一套 `flushCriticalState()`。
+- **镜像依赖防回归**：新增 `test/dockerfile-deps.test.js`，沿 `server.js` 的 require 闭包校验每个运行时
+  文件都在 Dockerfile `COPY` 覆盖范围内（之前漏 `COPY package.json` 只会在镜像里才暴露）。
+- **静态资源更快**：gzip 结果进内存 LRU 缓存（`STATIC_GZIP_CACHE_MB`，默认 32MB），
+  同一文件重复请求不再同步压缩阻塞事件循环；HTML ETag 带版本号。
+- **安全响应头**：`nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: no-referrer`、
+  `CSP frame-ancestors 'self'`；CORS 允许 `Authorization` 头。
+- **监控更全**：`/metrics` 增音源直链命中/失败、`/stream` 缓存命中/未命中、缓存失败与重试、
+  失败待重试歌曲数、直播频道数/刷新失败、批量下载进度、最近备份是否成功；备份失败也推告警。
+- **本地/CI 共用上游补齐**：`scripts/with-upstream.sh` 按 Dockerfile 锁定 commit 补齐缺失的上游文件
+  （不覆盖本仓库文件），本地 `npm test` 与 CI 行为一致。
+
 ## 本版优化（v1.4.5）
 
 - **工程化收尾（同版本内）**：`server.js` 的鉴权逻辑抽到 `src/auth.js`（登录表单、cookie、
@@ -275,6 +294,8 @@ docker compose up -d
 | `ALERT_WEBHOOK` | 5xx 时 POST `{text, at}` 到该地址（企业微信/钉钉/飞书机器人），1 条/分钟限流 | 空（不推送） |
 | `DOWNLOAD_RESERVED` | 给点播预留的下载名额（批量下载最多占 `DOWNLOAD_BUDGET - DOWNLOAD_RESERVED`） | `2` |
 | `CACHE_SAVE_DEBOUNCE_MS` | 曲库索引落盘 debounce 毫秒数 | `500` |
+| `STATIC_GZIP_CACHE_MB` | 静态资源 gzip 结果内存缓存上限（MB），`0` 关闭缓存 | `32` |
+| `STATIC_GZIP_CACHE_ENTRIES` | 静态资源 gzip 缓存最大条目数 | `200` |
 | `DISK_WARN_MB` | 磁盘余量低于该值（MB）告警 | `2048` |
 | `DISK_CHECK_INTERVAL_MS` | 磁盘水位检查间隔（毫秒，最小 60000） | `300000` |
 | `DISK_ALERT_INTERVAL_MS` | 磁盘告警最小间隔（毫秒） | `21600000`（6h） |
@@ -292,7 +313,8 @@ docker compose up -d
 **推荐用法**：开启鉴权后，浏览器打开 `http://NAS_IP:8080/login`，在表单里输入 token 登录。服务端只回写
 HttpOnly cookie 并自动进入电视端，token 不进地址栏、浏览器历史或代理日志（登录页与跳转均带
 `Cache-Control: no-store`）。旧的 `?token=` 用法仍兼容，但校验通过后会 302 到去掉 token 的干净 URL；
-API 客户端继续用 `X-Access-Token` 请求头即可。
+API 客户端可用 `Authorization: Bearer <token>` 或 `X-Access-Token` 请求头（Prometheus、脚本都推荐前者）。
+连续输错 10 次 token 后该 IP 会被暂时限流 5 分钟（返回 429，`Retry-After` 秒数）。
 
 **客人限时邀请**：电视端「扫码点歌」弹窗里选好时长（30 分 / 2 小时 / 6 小时 / 24 小时）点「生成邀请码」，
 得到一个二维码/链接。朋友扫码后即可用手机点歌，到期自动失效，且**只能搜索和点歌**——音源导入、曲库删除、
@@ -491,7 +513,7 @@ compose 默认用 `${IMAGE_TAG:-latest}` / `${SYNC_IMAGE_TAG:-latest}`；生产�
 ## 验证
 
 ```bash
-curl http://127.0.0.1:8080/api/v1/health              # version 1.4.5，ready:true，live.channels>0
+curl http://127.0.0.1:8080/api/v1/health              # version 1.5.0，ready:true，live.channels>0
 curl http://127.0.0.1:8080/api/v1/lx/current           # 看 name / sources / hash
 curl http://127.0.0.1:8080/api/v1/live/channels | head -c 300   # 看直播频道表
 curl http://127.0.0.1:8080/m | head -c 200            # 手机点歌页（上游固定 commit 快照）
@@ -505,7 +527,9 @@ cat /vol1/1000/docker/maidong-ktv/data/live/channels.json | head -c 300  # 直�
 
 ## 监控（可选）
 
-服务自带 Prometheus 文本指标 `GET /metrics`（请求数、5xx、慢请求、下载/直播并发、磁盘余量等）。
+服务自带 Prometheus 文本指标 `GET /metrics`（请求数、5xx、慢请求、下载/直播并发、磁盘余量、
+音源直链命中/失败、缓存命中/失败重试、直播频道数、批量下载进度、最近备份状态等）。
+设了 `ACCESS_TOKEN` 时，抓取用标准 `Authorization: Bearer <token>` 请求头（不需要把 token 放 URL）。
 想在 NAS 上配 Prometheus + Grafana 看板与告警，按 [docs/grafana/README.md](docs/grafana/README.md)
 抓取配置、导入 `dashboard.json`、加载 `alerts.yml` 即可；本仓库不打包监控容器，不影响现有部署。
 

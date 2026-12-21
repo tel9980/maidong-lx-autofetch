@@ -18,22 +18,16 @@ const os = require('os');
 const zlib = require('zlib');
 
 // 进程级兜底：单条流/单个请求的异常不允许把整个服务带崩（只记录，继续服务）。
-// 10 分钟内超过 5 次则主动退出，让 Docker 重启而不是带病长期运行。
-const FATAL_WINDOW_MS = 10 * 60 * 1000;
-const FATAL_MAX = 5;
-let fatalEvents = [];
-function onFatal(type, e) {
-  const now = Date.now();
-  fatalEvents = fatalEvents.filter((t) => now - t <= FATAL_WINDOW_MS);
-  fatalEvents.push(now);
-  console.error(`[${type}]`, e);
-  if (fatalEvents.length > FATAL_MAX) {
-    console.error(`[fatal] 10 分钟内 ${type} 等未捕获异常 ${fatalEvents.length} 次（>${FATAL_MAX}），进程退出以便重启恢复`);
-    process.exit(1);
-  }
-}
-process.on('uncaughtException', (e) => onFatal('uncaughtException', e));
-process.on('unhandledRejection', (e) => onFatal('unhandledRejection', e));
+// 每次异常先尽力把队列/偏好/指标等关键状态落盘（带超时），10 分钟内超过 5 次再退出，
+// 让 Docker 重启而不是带病长期运行。实现见 src/fatal-guard.js。
+const { createFatalHandler } = require('./src/fatal-guard');
+const fatalHandler = createFatalHandler({
+  maxFatal: 5,
+  windowMs: 10 * 60 * 1000,
+  flush: () => flushCriticalState(),
+});
+process.on('uncaughtException', (e) => fatalHandler.onFatal('uncaughtException', e));
+process.on('unhandledRejection', (e) => fatalHandler.onFatal('unhandledRejection', e));
 
 const { assertPublicUrl, safeRequestTarget, MAX_REDIRECTS } = require('./src/url-safety');
 const { planEviction } = require('./src/cache-lru');
@@ -91,7 +85,7 @@ const KW_URL_TTL = 3 * 60 * 1000;
 const ACCESS_TOKEN = auth.ACCESS_TOKEN;
 
 // 轻量命中率计数（只统计本进程内的直链解析命中，重启归零）
-const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0 };
+const stats = { museHit: 0, museMiss: 0, kwHit: 0, kwMiss: 0, kwFail: 0, lxFail: 0 };
 
 // 慢请求日志阈值（毫秒）；>= 该值或 5xx 的请求会打一行日志
 const SLOW_LOG_MS = Number(process.env.SLOW_LOG_MS || 2000);
@@ -165,7 +159,8 @@ const hlsSem = createSemaphore(Math.max(1, Number(process.env.MAX_CONCURRENT_HLS
 
 // 运行指标（/api/v1/metrics 暴露；进程重启归零）
 const metrics = {
-  requests: 0, errors5xx: 0, slow: 0, liveActive: 0, startedAt: Date.now(),
+  requests: 0, errors5xx: 0, slow: 0, liveActive: 0,
+  songCacheHits: 0, songCacheMisses: 0, startedAt: Date.now(),
 };
 let lastAlertAt = 0;
 function alertWebhook(text) {
@@ -315,9 +310,29 @@ async function resolveKwUrlCached(songId, quality) {
 }
 
 async function resolveSongUrl(song) {
-  const viaKw = await resolveKwUrlCached(songIdOf(song), song && song.quality);
+  let viaKw = null;
+  let kwThrew = false;
+  try {
+    viaKw = await resolveKwUrlCached(songIdOf(song), song && song.quality);
+  } catch (e) {
+    // 酷我接口异常不应让整次解析失败：计入失败指标后回退 LX 脚本
+    kwThrew = true;
+    stats.kwFail += 1;
+    console.error('[kw] 直链解析失败:', e && e.message || e);
+  }
   if (viaKw) return viaKw;
-  if (sandbox.ready) return sandbox.resolveMusicUrl(song && song.musicInfo, (song && song.quality) || '128k');
+  if (!kwThrew) stats.kwFail += 1; // 返回空也算一次解析失败
+  if (sandbox.ready) {
+    let viaLx = null;
+    try {
+      viaLx = await sandbox.resolveMusicUrl(song && song.musicInfo, (song && song.quality) || '128k');
+    } catch (e) {
+      stats.lxFail += 1;
+      throw e;
+    }
+    if (viaLx) return viaLx;
+    stats.lxFail += 1;
+  }
   return null;
 }
 
@@ -585,17 +600,71 @@ async function statSize(p) {
 
 const COMPRESSIBLE_EXT = new Set(['.html', '.js', '.css', '.json', '.svg', '.txt', '.map']);
 
-/** 静态缓冲响应：>1KB 且客户端支持 gzip 时压缩后发出。 */
+// 静态资源 gzip 结果缓存：按 ETag 键控、LRU 淘汰，避免每次请求都在事件循环里同步压缩
+// （多台电视/手机同时刷新时会卡住其他请求）。压缩本身走 zlib.gzip 的线程池异步完成。
+const STATIC_GZIP_CACHE_MAX = Math.max(0, Number(process.env.STATIC_GZIP_CACHE_MB || 32)) * 1024 * 1024;
+const STATIC_GZIP_CACHE_ENTRIES = Math.max(0, Number(process.env.STATIC_GZIP_CACHE_ENTRIES || 200));
+const staticGzipCache = new Map(); // key -> Buffer（Map 插入序即 LRU 顺序）
+const staticGzipInflight = new Map();
+let staticGzipCacheBytes = 0;
+
+function staticGzipPrune() {
+  while (staticGzipCache.size > STATIC_GZIP_CACHE_ENTRIES ||
+         (STATIC_GZIP_CACHE_MAX > 0 && staticGzipCacheBytes > STATIC_GZIP_CACHE_MAX)) {
+    const oldest = staticGzipCache.keys().next().value;
+    if (oldest === undefined) break;
+    staticGzipCacheBytes -= staticGzipCache.get(oldest).length;
+    staticGzipCache.delete(oldest);
+  }
+}
+
+/** 异步 gzip（命中缓存直接返回）。key 由调用方保证内容唯一（ETag/长度）。 */
+function gzipCached(key, buf) {
+  const hit = staticGzipCache.get(key);
+  if (hit) {
+    staticGzipCache.delete(key);
+    staticGzipCache.set(key, hit);
+    return Promise.resolve(hit);
+  }
+  if (staticGzipInflight.has(key)) return staticGzipInflight.get(key);
+  const job = new Promise((resolve, reject) => {
+    zlib.gzip(buf, (err, out) => {
+      if (err) { reject(err); return; }
+      if (STATIC_GZIP_CACHE_MAX > 0 && out.length <= STATIC_GZIP_CACHE_MAX) {
+        staticGzipCache.set(key, out);
+        staticGzipCacheBytes += out.length;
+        staticGzipPrune();
+      }
+      resolve(out);
+    });
+  }).finally(() => { staticGzipInflight.delete(key); });
+  staticGzipInflight.set(key, job);
+  return job;
+}
+
+/** 静态缓冲响应：>1KB 且客户端支持 gzip 时异步压缩（带结果缓存）后发出。 */
 function sendStaticBuffer(req, res, buf, ext, common) {
   const headers = { ...common, 'Content-Type': MIME[ext] || 'application/octet-stream' };
-  let body = buf;
-  if (buf.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
-    body = zlib.gzipSync(buf);
-    headers['Content-Encoding'] = 'gzip';
+  if (buf.length < GZIP_MIN_BYTES || !acceptsGzip(req)) {
+    headers['Content-Length'] = buf.length;
+    res.writeHead(200, headers);
+    res.end(buf);
+    return;
   }
-  headers['Content-Length'] = body.length;
-  res.writeHead(200, headers);
-  res.end(body);
+  const key = `${common.ETag || ''}|${ext}|${buf.length}`;
+  gzipCached(key, buf).then((gz) => {
+    if (res.destroyed) return;
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(200, headers);
+    res.end(gz);
+  }, (err) => {
+    console.error('[static] gzip 失败，回退原文:', err.message);
+    if (res.destroyed) return;
+    headers['Content-Length'] = buf.length;
+    res.writeHead(200, headers);
+    res.end(buf);
+  });
 }
 
 function serveFile(req, res, filePath, headers = {}) {
@@ -606,8 +675,10 @@ function serveFile(req, res, filePath, headers = {}) {
       return;
     }
     const ext = path.extname(filePath).toLowerCase();
-    const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
     const isHtml = ext === '.html';
+    // HTML 内容里 __V__ 会被替换成当前 VERSION：ETag 必须把版本算进去，
+    // 否则升级后文件 mtime/size 不变时浏览器/电视端会沿用旧页面的 304。
+    const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}${isHtml ? '-' + VERSION : ''}"`;
     const common = {
       'Accept-Ranges': 'bytes',
       ETag: etag,
@@ -712,6 +783,10 @@ function handleStream(req, res, url) {
   if (!song) return sendJson(res, 400, { error: '缺少 songId' });
 
   (async () => {
+    // 点歌到达时本地曲库是否已有该曲（命中率信号，用于看缓存效果）
+    if (cache.songs[song.songId] && cache.has(song.songId)) metrics.songCacheHits += 1;
+    else metrics.songCacheMisses += 1;
+
     // 1) 曲库缓存命中 → 直接播 NAS 上的文件（支持 Range）
     const serve = () => {
       const cached = cache.songs[song.songId];
@@ -1349,10 +1424,20 @@ const server = http.createServer((req, res) => {
     res.writeHead(400); res.end(); return;
   }
 
+  // 基础安全响应头（所有响应，含 API / 静态 / 媒体）：
+  // 禁 MIME 嗅探、防点击劫持（仅同源可嵌入 iframe）、不向外部站点泄露 Referer。
+  // CSP 只限制 frame-ancestors，不影响页面内联脚本/样式，避免误伤电视端页面。
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+
   // 一次性登录页：POST token 换 cookie。必须在下面的鉴权块之前处理，否则未登录时会被 401 挡住。
   // 浏览器地址栏只有干净的 /login，token 不进历史 / 代理日志 / Referer。
   // 实现见 src/auth.js。
-  if (auth.handleLogin(req, res, url, readBody)) return;
+  if (auth.handleLogin(req, res, url, readBody, {
+    onLimit: (ip, retryAfterSec) => alertWebhook(`[maidong] /login 失败次数过多，已暂时限流：ip=${ip} retry=${retryAfterSec}s`),
+  })) return;
 
   // 慢请求日志：超过 SLOW_LOG_MS（默认 2000ms）才打一行，方便发现卡顿来源
   const reqStart = Date.now();
@@ -1379,7 +1464,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(204, {
       ...corsHeaders(),
       'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type,X-Access-Token',
+      'Access-Control-Allow-Headers': 'Content-Type,X-Access-Token,Authorization',
     });
     return res.end();
   }
@@ -1541,11 +1626,13 @@ async function backupData() {
     backupState.ok = false;
     backupState.error = e.message;
     console.error('[backup] 失败:', e.message);
+    alertWebhook(`[maidong] 数据备份失败：${e.message}`);
   }
 }
 
 function sendPrometheus(req, res) {
   const d = dlBudget.stats();
+  const bulkS = bulk.state;
   const lines = [
     '# HELP maidong_requests_total Total HTTP requests',
     '# TYPE maidong_requests_total counter',
@@ -1566,6 +1653,40 @@ function sendPrometheus(req, res) {
     `maidong_live_active ${metrics.liveActive}`,
     '# TYPE maidong_uptime_seconds gauge',
     `maidong_uptime_seconds ${Math.floor(process.uptime())}`,
+    '# TYPE maidong_muse_url_hits_total counter',
+    `maidong_muse_url_hits_total ${stats.museHit}`,
+    '# TYPE maidong_muse_url_misses_total counter',
+    `maidong_muse_url_misses_total ${stats.museMiss}`,
+    '# TYPE maidong_kw_url_hits_total counter',
+    `maidong_kw_url_hits_total ${stats.kwHit}`,
+    '# TYPE maidong_kw_url_misses_total counter',
+    `maidong_kw_url_misses_total ${stats.kwMiss}`,
+    '# TYPE maidong_kw_url_failures_total counter',
+    `maidong_kw_url_failures_total ${stats.kwFail}`,
+    '# TYPE maidong_lx_url_failures_total counter',
+    `maidong_lx_url_failures_total ${stats.lxFail}`,
+    '# TYPE maidong_song_cache_hits_total counter',
+    `maidong_song_cache_hits_total ${metrics.songCacheHits}`,
+    '# TYPE maidong_song_cache_misses_total counter',
+    `maidong_song_cache_misses_total ${metrics.songCacheMisses}`,
+    '# TYPE maidong_cache_download_failures_total counter',
+    `maidong_cache_download_failures_total ${cache.counters.downloadFailures}`,
+    '# TYPE maidong_cache_retries_total counter',
+    `maidong_cache_retries_total ${cache.counters.retriesScheduled}`,
+    '# TYPE maidong_song_cache_failed gauge',
+    `maidong_song_cache_failed ${Object.keys(cache.failed).length}`,
+    '# TYPE maidong_live_channels gauge',
+    `maidong_live_channels ${liveSource.channels.length}`,
+    '# TYPE maidong_live_refresh_failures gauge',
+    `maidong_live_refresh_failures ${liveSource._fails || 0}`,
+    '# TYPE maidong_bulk_running gauge',
+    `maidong_bulk_running ${bulkS.running ? 1 : 0}`,
+    '# TYPE maidong_bulk_total gauge',
+    `maidong_bulk_total ${bulkS.total || 0}`,
+    '# TYPE maidong_bulk_done gauge',
+    `maidong_bulk_done ${bulkS.done || 0}`,
+    '# TYPE maidong_bulk_failed gauge',
+    `maidong_bulk_failed ${bulkS.failed || 0}`,
   ];
   if (diskState.freeMB !== null) {
     lines.push('# TYPE maidong_disk_free_bytes gauge');
@@ -1576,6 +1697,12 @@ function sendPrometheus(req, res) {
     lines.push(`maidong_cache_bytes ${cacheUsage.totalBytes}`);
     lines.push('# TYPE maidong_cache_max_bytes gauge');
     lines.push(`maidong_cache_max_bytes ${cacheUsage.maxBytes}`);
+  }
+  if (backupState.lastAt > 0) {
+    lines.push('# TYPE maidong_backup_last_ok gauge');
+    lines.push(`maidong_backup_last_ok ${backupState.ok === true ? 1 : 0}`);
+    lines.push('# TYPE maidong_backup_last_run_timestamp_seconds gauge');
+    lines.push(`maidong_backup_last_run_timestamp_seconds ${Math.floor(backupState.lastAt / 1000)}`);
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(lines.join('\n') + '\n');
@@ -1615,6 +1742,23 @@ setInterval(() => {
 }, 60 * 60 * 1000).unref?.();
 
 // ---------- 优雅退出：收到 SIGTERM/SIGINT 后停新连接、等在途请求收尾、清 .part ----------
+/**
+ * 退出/崩溃前把关键内存状态落盘（点歌队列、收藏偏好、曲库索引、计数、批量进度）。
+ * 每一步独立 try：任何一步失败不影响其余步骤，也不向调用方抛错。
+ */
+async function flushCriticalState() {
+  const steps = [
+    ['queue', () => queue.flush()],
+    ['prefs', () => flushPrefs()],
+    ['cache', () => cache.flush()],
+    ['metrics', () => persistMetrics()],
+    ['bulk', () => bulk._saveState()],
+  ];
+  for (const [name, fn] of steps) {
+    try { await fn(); } catch (e) { console.error(`[fatal] ${name} 落盘失败:`, e && e.message ? e.message : e); }
+  }
+}
+
 let shuttingDown = false;
 async function shutdown(signal) {
   if (shuttingDown) return;
@@ -1632,11 +1776,9 @@ async function shutdown(signal) {
   if (force.unref) force.unref();
   server.close(async () => {
     try { await cleanupStaleParts(PART_DIRS, 0, activeDownloads); } catch (_) {}
-    try { await queue.flush(); } catch (_) {}
-    try { await flushPrefs(); } catch (_) {}
+    try { await flushCriticalState(); } catch (_) {}
     try { await cache.close(); } catch (_) {}
     try { museRank.close(); } catch (_) {}
-    try { await persistMetrics(); } catch (_) {}
     console.log('[shutdown] 已退出');
     process.exit(0);
   });

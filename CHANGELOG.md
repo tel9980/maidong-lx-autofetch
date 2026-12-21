@@ -7,7 +7,19 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-21
+
 ### Added
+- `src/fatal-guard.js` + `flushCriticalState()`：未捕获异常/未处理 rejection 先落盘点歌队列、收藏、
+  曲库索引、计数与批量进度（3s 超时兜底）再退出；10 分钟内异常超 5 次才退出，避免启动即崩时重启死循环。
+- `scripts/with-upstream.sh`：本地与 CI 共用「按 Dockerfile 锁定 commit 补齐上游文件」逻辑，
+  `docker.yml` 的 Node 单测步骤改为调用该脚本，本地 `npm test` 前可同样补齐。
+- `/metrics` 指标扩充到 30+：音源直链命中/失败（muse / 酷我 / lx）、`/stream` 缓存命中/未命中、
+  缓存下载失败与重试、失败待重试歌曲数、直播频道数与刷新失败次数、批量下载进度、最近一次备份是否成功；
+  备份失败也会触发 `ALERT_WEBHOOK`。
+- 新增单测：`test/dockerfile-deps.test.js`（Dockerfile COPY 依赖闭包校验）、
+  `test/auth-hardening.test.js`（`safeEqual` / Bearer / 登录限速）、`test/cache.test.js`（索引、等待队列、失败重试计数）、
+  `test/bulk-control.test.js`（start 校验、scan/mv 模式、stop 中止、重启状态复位）。Node 单测共 134 项。
 - `src/db-backup.js` + `test/db-backup.test.js`（6 项）：SQLite WAL 模式下用 `VACUUM INTO` 生成一致性快照，
   修复 `backupData()` 直接 copyFile 会漏未 checkpoint 数据的问题；`test/grafana-config.test.js`（6 项）
   校验看板/告警指标名与 `/metrics` 对齐；`test/url-safety.test.js`（12 项）、`test/lx-sandbox.test.js`（13 项）、
@@ -34,6 +46,10 @@
   并补充「小主机坏了怎么办」备用节——用电视上已有的 TVBox 填 `https://hy.663.de5.net/live.txt` 直接看电视。
 
 ### Fixed
+- `/login` 无失败限速：按 IP 固定窗口计数（`LOGIN_MAX_FAILS`，默认 10 次 / 5 分钟），超限返回 429 +
+  `Retry-After` 并触发 `ALERT_WEBHOOK` 告警；登录成功清零。
+- 访问 token 比较非恒定时间：`src/auth.js` 新增 `safeEqual()`，`/login`、`authorize`、系统路由的
+  `ACCESS_TOKEN` 比较全部改用 `timingSafeEqual`（长度不同直接判不等）。
 - SSRF 校验与连接间的 DNS rebinding 时间窗：`assertPublicUrl()` 校验域名后 `lib.request({hostname})` 会二次解析，
   两次之间域名可 rebinding 到私网。新增 `safeRequestTarget()` 钉住已校验 IP，代理缓存与直播反代两处请求点改用它。
 - 版本号三处硬编码漂移：`server.js` 改从 `package.json` 读版本，`docker.yml` 同步，`config-check.sh` 加校验。
@@ -65,6 +81,13 @@
 - 访问 token 经 URL query 传递导致的凭据泄漏路径（见上方 `/login`）。
 
 ### Changed
+- 鉴权新增标准 `Authorization: Bearer <token>` 请求头（`suppliedToken` 同步支持；`X-Access-Token`、
+  `?token=`、cookie 继续兼容）；`docs/grafana/README.md` 的 Prometheus 抓取示例从 `params: token:`
+  改为 `authorization: { type: Bearer, credentials: ... }`，避免 token 留在 URL 与访问日志里。
+- 静态资源 gzip 结果增加内存 LRU 缓存（`STATIC_GZIP_CACHE_MB`，默认 32；`STATIC_GZIP_CACHE_ENTRIES`，默认 200），
+  同一文件重复请求不再同步 `gzipSync` 阻塞事件循环；HTML 的 ETag 追加版本号，发版后自动失效。
+- 所有 HTTP 响应加安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、
+  `Referrer-Policy: no-referrer`、`Content-Security-Policy: frame-ancestors 'self'`；CORS `Allow-Headers` 加入 `Authorization`。
 - `server.js` 只保留启动装配与 `handleApi` 分发；`prefsUpdatedAt` 改为 `prefsState.updatedAt` 对象引用。
 - Dockerfile 补 `COPY src/routes/`；CI 语法检查覆盖 `src/routes/*.js`。
 - 文档中的鉴权用法改为优先 `/login`；旧的 `?token=` 仍兼容，但校验通过后 302 到去掉 token 的干净 URL。

@@ -55,8 +55,10 @@ openssl rand -hex 16
 
 - 浏览器打开 `https://ktv.example.com/login`，表单输入 token；
 - 服务端只回写 HttpOnly cookie 并跳到 `/tv`，token 不进地址栏、浏览器历史、代理日志；
-- API 客户端用 `X-Access-Token` 请求头，不要在 URL 里带 `?token=`；
-- 旧的 `?token=` 用法兼容，但校验通过后会 302 到去掉 token 的干净 URL。
+- API 客户端优先用标准 `Authorization: Bearer <token>` 请求头（`X-Access-Token` 仍兼容），不要在 URL 里带 `?token=`；
+- 旧的 `?token=` 用法兼容，但校验通过后会 302 到去掉 token 的干净 URL；
+- `/login` 按 IP 限制失败次数：5 分钟内输错 10 次返回 429（带 `Retry-After`），并推 `ALERT_WEBHOOK` 告警；
+  成功登录会清零该 IP 的计数。
 
 > ⚠️ 开启鉴权后，反向代理的 access log 里不应出现 `token=`。上线后用
 > `grep 'token=' /var/log/nginx/access.log` 验证；若有命中，说明还有旧链接在流通，

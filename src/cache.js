@@ -74,6 +74,8 @@ class LibraryCache {
     this._saveTimer = null;
     this._saving = null;
     this._dirty = false;
+    // 累计失败/重试计数（进程内，供 /metrics 观察缓存健康度）
+    this.counters = { downloadFailures: 0, retriesScheduled: 0 };
     this._load();
     fs.mkdirSync(this.musicDir, { recursive: true });
   }
@@ -259,6 +261,8 @@ class LibraryCache {
       active: this.active,
       failedCount: Object.keys(this.failed).length,
       recentFailed: Object.entries(this.failed).slice(-5).map(([songId, reason]) => ({ songId, reason })),
+      downloadFailures: this.counters.downloadFailures,
+      retriesScheduled: this.counters.retriesScheduled,
     };
   }
 
@@ -271,6 +275,7 @@ class LibraryCache {
         .catch((err) => {
           const reason = String(err && err.message || err);
           this.failed[job.songId] = reason;
+          this.counters.downloadFailures += 1;
           this._scheduleRetry(job, reason);
         })
         .finally(() => {
@@ -290,6 +295,7 @@ class LibraryCache {
     if (this._retryTimers.has(job.songId)) return;
     const delay = RETRY_DELAYS_MS[tries];
     this._retryCount.set(job.songId, tries + 1);
+    this.counters.retriesScheduled += 1;
     const timer = setTimeout(() => {
       this._retryTimers.delete(job.songId);
       if (this.stopped || this.has(job.songId)) return;

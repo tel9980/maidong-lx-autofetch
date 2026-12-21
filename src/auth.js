@@ -20,6 +20,77 @@ const GUEST_DEFAULT_MINUTES = 120;
 const GUEST_MIN_MINUTES = 5;
 const GUEST_MAX_MINUTES = 1440;
 
+// 登录失败限速（per-IP）：窗口内失败达到上限即暂时拒绝，防止局域网/公网被慢慢试 token
+const LOGIN_MAX_FAILS = 10;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * 常量时间比较两个 token（长度不同直接判不等；长度相同走 timingSafeEqual）。
+ * 用于替代 `supplied === ACCESS_TOKEN` / `!==`，避免比较耗时随前缀长度变化。
+ */
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = Buffer.from(a, 'utf8');
+  const y = Buffer.from(b, 'utf8');
+  if (x.length !== y.length) return false;
+  return x.length > 0 && crypto.timingSafeEqual(x, y);
+}
+
+/** 从 Authorization: Bearer <token> 头取出 token（Prometheus/脚本客户端推荐方式，token 不进 URL）。 */
+function bearerToken(req) {
+  const raw = String((req && req.headers && req.headers.authorization) || '');
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(raw);
+  return m ? m[1] : '';
+}
+
+/** 取请求来源 IP（用于登录失败计数）。 */
+function clientIp(req) {
+  return (req && req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+/**
+ * 登录失败限速器（按 IP 计数，固定窗口）。
+ * 单进程内存实现即可：限速目标是挡暴力尝试，不要求跨实例一致。
+ */
+function createLoginLimiter(options = {}) {
+  const maxFails = Math.max(1, Number(options.maxFails) || LOGIN_MAX_FAILS);
+  const windowMs = Math.max(1000, Number(options.windowMs) || LOGIN_WINDOW_MS);
+  const maxEntries = Math.max(10, Number(options.maxEntries) || 1000);
+  const buckets = new Map(); // ip -> { fails, resetAt }
+  function prune(now) {
+    for (const [ip, b] of buckets) if (b.resetAt <= now) buckets.delete(ip);
+  }
+  return {
+    maxFails,
+    windowMs,
+    /** @returns {{ blocked: boolean, retryAfterSec: number }} */
+    check(ip, now = Date.now()) {
+      const b = buckets.get(ip);
+      if (!b) return { blocked: false, retryAfterSec: 0 };
+      if (b.resetAt <= now) { buckets.delete(ip); return { blocked: false, retryAfterSec: 0 }; }
+      if (b.fails >= maxFails) return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((b.resetAt - now) / 1000)) };
+      return { blocked: false, retryAfterSec: 0 };
+    },
+    /** 记一次失败，返回当前窗口内的失败次数。 */
+    fail(ip, now = Date.now()) {
+      let b = buckets.get(ip);
+      if (!b || b.resetAt <= now) {
+        if (buckets.size >= maxEntries) prune(now);
+        b = { fails: 0, resetAt: now + windowMs };
+        buckets.set(ip, b);
+      }
+      b.fails += 1;
+      return b.fails;
+    },
+    /** 登录成功：清掉该 IP 的失败计数。 */
+    succeed(ip) { buckets.delete(ip); },
+    reset() { buckets.clear(); },
+    get size() { return buckets.size; },
+  };
+}
+
+const loginLimiter = createLoginLimiter();
+
 // 客人只读 + 点歌白名单；新增接口默认对客人关闭（白名单优于黑名单）。
 const GUEST_API_ALLOW = new Set([
   'GET /api/v1/health',
@@ -68,6 +139,7 @@ function guestExpiry(token) {
 function findGuestToken(req, url) {
   const candidates = [
     url.searchParams.get('token'),
+    bearerToken(req),
     req.headers['x-access-token'],
     readGuestCookieToken(req),
   ];
@@ -109,7 +181,7 @@ function readCookieToken(req) {
  */
 function suppliedToken(req, url, options = {}) {
   const qToken = url.searchParams.get('token');
-  const headerToken = req.headers['x-access-token'];
+  const headerToken = bearerToken(req) || req.headers['x-access-token'];
   const cookieToken = readCookieToken(req);
   return options.preferQuery === false
     ? (headerToken || cookieToken || qToken)
@@ -153,8 +225,9 @@ ${msg}
 
 /**
  * 处理 /login 路由。返回 true = 已写响应、调用方应直接 return；false = 未处理。
+ * options: { limiter?: 登录限速器, onLimit?: (ip, retryAfterSec) => void }（onLimit 用于接告警）。
  */
-function handleLogin(req, res, url, readBody) {
+function handleLogin(req, res, url, readBody, options = {}) {
   if (!ACCESS_TOKEN || url.pathname !== '/login') return false;
   const cookieValue = buildCookieValue(ACCESS_TOKEN, isSecureRequest(req));
   if (req.method === 'GET') {
@@ -163,13 +236,33 @@ function handleLogin(req, res, url, readBody) {
     return true;
   }
   if (req.method === 'POST') {
+    const limiter = options.limiter || loginLimiter;
+    const ip = clientIp(req);
+    const gate = limiter.check(ip);
+    if (gate.blocked) {
+      res.writeHead(429, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Retry-After': String(gate.retryAfterSec),
+      });
+      res.end(loginHtml('尝试次数过多，请稍后再试'));
+      if (typeof options.onLimit === 'function') {
+        try { options.onLimit(ip, gate.retryAfterSec); } catch (_) { /* 告警失败不影响响应 */ }
+      }
+      return true;
+    }
     Promise.resolve(readBody(req, 4096)).then((buf) => {
       const supplied = new URLSearchParams(buf.toString()).get('token') || '';
-      if (supplied !== ACCESS_TOKEN) {
+      if (!safeEqual(supplied, ACCESS_TOKEN)) {
+        const fails = limiter.fail(ip);
+        if (fails === limiter.maxFails && typeof options.onLimit === 'function') {
+          try { options.onLimit(ip, Math.ceil(limiter.windowMs / 1000)); } catch (_) { /* ignore */ }
+        }
         res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(loginHtml('令牌不正确，请重试'));
         return;
       }
+      limiter.succeed(ip);
       res.writeHead(302, {
         'Location': '/tv',
         'Set-Cookie': cookieValue,
@@ -196,7 +289,7 @@ function authorize(req, res, url) {
   const supplied = suppliedToken(req, url);
   const isSecure = isSecureRequest(req);
   const cookieValue = buildCookieValue(ACCESS_TOKEN, isSecure);
-  if (qToken && qToken === ACCESS_TOKEN) {
+  if (qToken && safeEqual(qToken, ACCESS_TOKEN)) {
     if (['/', '/tv', '/m'].includes(url.pathname)) {
       const clean = new URL(url.toString());
       clean.searchParams.delete('token');
@@ -210,14 +303,14 @@ function authorize(req, res, url) {
     }
     res.setHeader('Set-Cookie', cookieValue);
   }
-  if (supplied === ACCESS_TOKEN) return true;
+  if (safeEqual(supplied, ACCESS_TOKEN)) return true;
   if (local) return true; // 回环请求已过 ?token= 洗白，跳过 guest 判定与 401
 
   // 客人限时 token：仅白名单接口放行；页面入口走 302 种 md_guest cookie（手机端零改动）。
   const guestToken = findGuestToken(req, url);
   if (guestToken) {
     req.mdRole = 'guest';
-    if (qToken === guestToken && ['/', '/tv', '/m'].includes(url.pathname)) {
+    if (qToken && safeEqual(qToken, guestToken) && ['/', '/tv', '/m'].includes(url.pathname)) {
       const clean = new URL(url.toString());
       clean.searchParams.delete('token');
       const remaining = Math.max(1, Math.floor((guestExpiry(guestToken) - Date.now()) / 1000));
@@ -238,7 +331,7 @@ function authorize(req, res, url) {
   }
 
   res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ error: 'unauthorized', hint: '加 ?token= 或 X-Access-Token 头' }));
+  res.end(JSON.stringify({ error: 'unauthorized', hint: '加 ?token= 或 X-Access-Token / Authorization: Bearer 头' }));
   return false;
 }
 
@@ -248,4 +341,6 @@ module.exports = {
   signGuestToken, verifyGuestToken, guestExpiry, findGuestToken,
   buildGuestCookieValue, readGuestCookieToken, isGuestAllowed,
   GUEST_DEFAULT_MINUTES, GUEST_MIN_MINUTES, GUEST_MAX_MINUTES,
+  safeEqual, bearerToken, clientIp, createLoginLimiter, loginLimiter,
+  LOGIN_MAX_FAILS, LOGIN_WINDOW_MS,
 };

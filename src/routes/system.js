@@ -23,7 +23,7 @@ function createSystemRoutes(ctx) {
     if (url.pathname !== '/api/v1/guest/invite') return false;
     if (req.method === 'POST') {
       if (!ACCESS_TOKEN) { sendJson(res, 503, { ok: false, error: '必须先设置 ACCESS_TOKEN 才能生成客人邀请' }); return true; }
-      if (auth.suppliedToken(req, url, { preferQuery: false }) !== ACCESS_TOKEN) {
+      if (!auth.safeEqual(auth.suppliedToken(req, url, { preferQuery: false }), ACCESS_TOKEN)) {
         sendJson(res, 401, { ok: false, error: 'unauthorized' }); return true;
       }
       let minutes = Number(new URLSearchParams(url.search).get('minutes') || auth.GUEST_DEFAULT_MINUTES);
@@ -109,7 +109,7 @@ function createSystemRoutes(ctx) {
       // 导入脚本会改变沙箱执行内容，必须显式鉴权；未配置 ACCESS_TOKEN 时直接拒绝。
       if (!ACCESS_TOKEN) { sendJson(res, 503, { ok: false, error: '必须先设置 ACCESS_TOKEN 才能导入脚本' }); return true; }
       const supplied = auth.suppliedToken(req, url, { preferQuery: false });
-      const authenticated = supplied === ACCESS_TOKEN;
+      const authenticated = auth.safeEqual(supplied, ACCESS_TOKEN);
       console.log(JSON.stringify({ at: new Date().toISOString(), event: 'lx/import', ip: req.socket.remoteAddress || 'unknown', bytes: Number(req.headers['content-length'] || 0), authenticated }));
       if (!authenticated) { sendJson(res, 401, { ok: false, error: 'unauthorized' }); return true; }
       const body = await readBody(req);

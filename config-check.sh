@@ -33,6 +33,18 @@ else
   pass "CI 从 Dockerfile 读取上游 commit（无硬编码）"
 fi
 
+# 2b. CI 单测与本地共用上游补齐脚本（不内联 clone）
+if grep -q 'scripts/with-upstream.sh' .github/workflows/docker.yml && [ -f scripts/with-upstream.sh ]; then
+  pass "CI 与本地共用 scripts/with-upstream.sh 补齐上游"
+else
+  fail "CI 的 Node 单测应调用 scripts/with-upstream.sh（本地/CI 对齐）"
+fi
+if grep -q 'git clone' .github/workflows/docker.yml; then
+  fail "docker.yml 仍在工作流里内联 clone 上游，应改用 scripts/with-upstream.sh"
+else
+  pass "docker.yml 无内联上游 clone"
+fi
+
 # 3. .env.example 必须含生产必填的密钥键
 if grep -q '^LIVE_PROXY_SECRET=' .env.example; then
   pass ".env.example 含 LIVE_PROXY_SECRET"

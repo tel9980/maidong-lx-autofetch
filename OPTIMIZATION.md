@@ -201,3 +201,70 @@
 
 > 本轮后 Node 单测从 78 项增至 **115 项**，Python 单测 20 项，`config-check.sh` 全绿。
 > 测试覆盖的短板（安全模块、配置漂移、备份一致性）已补齐。
+
+---
+
+## 第三轮：安全加固、崩溃可恢复与测试补齐（2026-12-21，已全部处理，v1.5.0）
+
+第二轮完成后按「安全小口子 → 防回归 → 稳定性 → 覆盖率」四个方向梳理出 9 项，本轮全部落地：
+
+### 19. `/login` 无失败限速、token 比较非常量时间（已修复）
+
+- **问题**：`/login` POST 没有失败计数，局域网里 MAX 也能被慢慢猜 token；`ACCESS_TOKEN` 比较在
+  `/login`、`authorize`、系统路由共有 5 处 `===` / `!==`，耗时可能随前缀长度变化。
+- **处理**：`src/auth.js` 新增 `createLoginLimiter()`（按 IP 固定窗口，默认 10 次 / 5 分钟），
+  超限返回 429 + `Retry-After` 并回调 `onLimit` 推送 `ALERT_WEBHOOK`；新增 `safeEqual()` 统一
+  所有 token 比较；`test/auth-hardening.test.js` + `test/auth-login.test.js` 增 429 回归。
+
+### 20. Prometheus 抓取又把 token 放回 URL（已修复）
+
+- **问题**：`docs/grafana/README.md` 推荐 `params: token:`，token 会留在 Prometheus 配置与访问日志里。
+- **处理**：`suppliedToken()` 新增 `Authorization: Bearer <token>` 解析（`findGuestToken` 同样支持）；
+  README 抓取配置改为 `authorization: { type: Bearer, credentials: ... }`；401 提示文案同步。
+
+### 21. Dockerfile COPY 与运行时 require 无法自动校验（已修复）
+
+- **问题**：CI smoke 曾因 Dockerfile 漏 COPY `package.json` / `src/db-backup.js` 构建失败，
+  本仓库单测只在源码目录跑，发现不了。
+- **处理**：`test/dockerfile-deps.test.js` 解析 Dockerfile 的 COPY（本地文件/目录、`--from=upstream`
+  目录），从 `server.js` 沿相对 `require` 求闭包，断言每个运行时文件都被覆盖；package.json 必须本地 COPY。
+
+### 22. 未捕获异常直接 `process.exit(1)`，不走收尾（已修复）
+
+- **问题**：`onFatal` 直接退出，点歌队列 debounce 300ms 未落盘、曲库索引/计数器/bulk 进度可能丢失。
+- **处理**：新增 `src/fatal-guard.js`：先 `flushCriticalState()`（队列、偏好、缓存索引、metrics、bulk 状态，
+  每步独立 try，整体 3s 超时）再退出；同一窗口内异常超过 5 次才退，避免启动即崩时反复重启。
+  正常退出（SIGTERM/SIGINT）共用 `flushCriticalState()`。
+
+### 23. 静态资源同步 gzip、每次请求读盘（已修复）
+
+- **问题**：`sendStaticBuffer` 在请求路径里同步 `gzipSync`；重复请求重复压缩、阻塞事件循环。
+- **处理**：内存 LRU 缓存 gzip 结果（`STATIC_GZIP_CACHE_MB` 默认 32、`STATIC_GZIP_CACHE_ENTRIES` 默认 200，
+  按 ETag+扩展名+长度做 key，异步 `zlib.gzip` 并去重并发的同 key 压缩）；HTML 的 ETag 追加版本号，
+  发版后缓存自动失效。
+
+### 24. 响应缺安全头（已修复）
+
+- **处理**：每个响应统一加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、
+  `Referrer-Policy: no-referrer`、`Content-Security-Policy: frame-ancestors 'self'`；CORS `Allow-Headers`
+  加 `Authorization`。
+
+### 25. `cache.js` / `bulk.js` 控制流基本无单测（已修复）
+
+- **处理**：`test/cache.test.js`（5 项：索引登记/持久化/移除、waitUntilCached 三态、失败计数与退避重试、
+  解析失败不重试、重试上限 3 次）；`test/bulk-control.test.js`（5 项：start 前置校验、range/scan/mv
+  参数计算、重复 start 拒绝、stop 中止与停止中拒绝、重启状态复位）。
+
+### 26. 业务健康度没有指标、备份失败无告警（已修复）
+
+- **处理**：`/metrics` 增音源直链命中/失败（muse、酷我、lx）、`/stream` 缓存命中/未命中、缓存下载失败
+  与重试、失败待重试歌曲数、直播频道数与刷新失败次数、批量下载进度、最近备份是否成功与时间；
+  `backupData()` 失败推 `ALERT_WEBHOOK`。`docs/grafana/README.md` 指标表同步，`grafana-config.test.js` 守护。
+
+### 27. 本地与 CI 的上游补齐逻辑不一致（已修复）
+
+- **问题**：CI 在 workflow 里内联 clone+copy 上游文件，本地 `npm test` 缺文件无法直接跑。
+- **处理**：抽出 `scripts/with-upstream.sh`（commit 从 Dockerfile 读、只补缺失文件、支持 `UPSTREAM_DIR`
+  复用本地克隆、临时目录退出清理）；`docker.yml` 的 Node 单测步骤改为调用该脚本。
+
+> 本轮后 Node 单测从 115 项增至 **134 项**，`config-check.sh` 全绿。
